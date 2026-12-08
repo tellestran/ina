@@ -1,0 +1,3 @@
+# One deployment target for every build, so packaging does not rebuild everything.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"

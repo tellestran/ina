@@ -1,0 +1,10 @@
+[package]
+name = "ina-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "What a plugin implements, and what Ina asks of one"
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"

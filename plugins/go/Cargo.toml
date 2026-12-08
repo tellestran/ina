@@ -1,0 +1,8 @@
+[package]
+name = "ina-plugin-go"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+ina-plugin = { path = "../../crates/plugin-api" }

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 260" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Ina's jellyfish: one drawing, coloured by whoever uses it. Its tentacles are drawn on the landing page only (site/index.html).
+       packaging/icon.swift and the welcome screen (src/view.rs) read these paths by id. -->
+  <path id="bell" stroke-width="16" d="M40 190 C40 90 90 40 150 40 C210 40 260 90 260 190 C280 196 284 222 262 232 C246 240 232 230 222 222 C210 246 186 246 176 226 C168 248 132 248 124 226 C114 246 90 246 78 222 C68 230 54 240 38 232 C16 222 20 196 40 190 Z"/>
+  <path id="eyes" stroke-width="16" d="M118 118 V152 M182 118 V152"/>
+</svg>

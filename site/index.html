@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ina for Mac</title>
+<meta name="description" content="Ina is a native macOS app for reading code and reviewing Git changes, with light editing and a real terminal. It idles at about 120 MB.">
+<link rel="icon" href="favicon.png">
+<style>
+/* VOICE occasion: a product launch, confident and quiet, like the app
+   IDEA the app's own icon world: a white jellyfish drifting in near-black water, light because it carries nothing
+   PICTURE the real app, large, in a window; the jellyfish swims about the hero and walks the window's top edge
+   COLOUR almost monochrome: near-black with a faint violet tint, bands a shade apart; text plain white and greys, untinted
+   TYPE the system's own (SF Pro on a Mac), nothing downloaded: 600 for display, tightened, 400 for text
+   LAYOUT laptop: title across the top, window full width beneath it; phone: title, window, buttons stacked */
+:root{--sans:-apple-system,BlinkMacSystemFont,system-ui,"Segoe UI",sans-serif;color-scheme:dark;--bg:#0c0b10;--raise:#131119;--ink:#f5f5f5;--soft:#b3b3b3;--faint:#858585;--line:#272331}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 var(--sans);overflow-x:clip;-webkit-font-smoothing:antialiased}
+img{max-width:100%;height:auto;display:block}
+a{color:inherit}
+h1,h2{font-family:var(--sans);font-weight:600;line-height:1.05;letter-spacing:-.03em;text-wrap:balance;margin:0}
+h2{font-size:clamp(34px,4.6vw,54px)}
+p{margin:0}
+.band{padding-block:clamp(56px,8vw,112px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin-inline:auto}
+.lede{font-size:clamp(18px,1.6vw,21px);color:var(--soft);max-width:36em}
+.btn{display:inline-flex;align-items:center;gap:10px;min-height:48px;padding:0 22px;border-radius:12px;font-weight:600;text-decoration:none;white-space:nowrap;transition:transform .15s}
+.btn:hover{transform:translateY(-1px)}
+.btn:focus-visible,a:focus-visible,button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+.btn.main{background:var(--ink);color:var(--bg)}
+.btn.quiet{color:var(--ink);box-shadow:inset 0 0 0 1px rgba(255,255,255,.18);transition:transform .15s,background-color .15s}
+.btn.quiet:hover{background:rgba(255,255,255,.06)}
+/* where the jellyfish turns up, small and still, once it has fallen off the window */
+.corner{position:absolute;top:0;left:0;right:0;height:64px;max-width:calc(1240px + 2 * max(5vw,16px));margin-inline:auto;padding-inline:max(5vw,16px);display:flex;align-items:center;color:var(--ink);opacity:0;transition:opacity 1.2s ease;pointer-events:none}
+.corner svg{display:block;height:auto;overflow:visible}
+.corner.shown{opacity:1;pointer-events:auto;cursor:pointer}
+/* on a narrow screen there is no jellyfish swimming about: only the mark, from the start */
+@media(max-width:900px){.peek{display:none}.corner,.corner.shown{opacity:1;pointer-events:none;cursor:auto}}
+/* hero */
+.hero{padding-block:clamp(88px,9vw,136px) clamp(40px,6vw,72px)}
+.hero .top{position:relative;z-index:3;display:grid;justify-items:center;text-align:center;gap:clamp(24px,3vw,36px)}
+.hero h1{font-size:clamp(46px,7.6vw,100px)}
+.hero h1 span{display:block}
+/* "quiet" settles: it arrives blurred and loose, then comes into focus as its letters draw together,
+   a little dimmer than the words around it */
+.settle{font-style:normal;display:inline-block;color:#9a9a9a}
+@media (prefers-reduced-motion:no-preference){.settle{animation:settle 1.8s cubic-bezier(.2,.7,.2,1) .25s both}}
+@keyframes settle{from{filter:blur(10px);letter-spacing:.08em;opacity:.35}}
+.hero .side{display:grid;gap:22px;justify-items:center}
+.hero .lede{margin-inline:auto;text-wrap:balance}
+.cta{display:flex;flex-wrap:wrap;gap:12px;justify-content:center}
+/* too narrow for the two side by side: one above the other, the same width */
+/* at the foot of the page, for anyone wary of a small project: prompts to hand their own coding agent */
+.ask{display:none;flex-wrap:wrap;align-items:center;gap:10px;margin-top:clamp(40px,5vw,64px);padding-top:24px;border-top:1px solid var(--line);font-size:14px;color:var(--faint)}
+.ask > span{margin-right:auto}
+.js .ask{display:flex}
+.ask button{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0 12px;border:0;border-radius:999px;background:none;box-shadow:inset 0 0 0 1px var(--line);font:500 13px/1 var(--sans);color:var(--soft);cursor:pointer;transition:color .15s,box-shadow .15s}
+.ask button:hover{color:var(--ink);box-shadow:inset 0 0 0 1px rgba(255,255,255,.3)}
+.ask button svg{flex:none}
+@media(max-width:480px){.hero .cta{flex-direction:column;align-items:stretch;width:min(100%,300px)}.hero .cta .btn{justify-content:center}}
+/* the jellyfish rests on the window's top edge;
+   with motion allowed, the script lets it float about the hero, walk the window's top edge,
+   take off when pressed, and fall off for good if it walks over an end */
+.preview{position:relative;margin-top:clamp(56px,7vw,96px)}
+.peek{position:absolute;z-index:0;width:clamp(40px,4.5vw,60px);right:8%;bottom:100%;color:var(--ink);pointer-events:none}
+.peek svg{display:block;width:100%;height:auto;overflow:visible}
+.peek.swim{z-index:2;left:0;top:0;right:auto;bottom:auto;will-change:transform}
+.peek.walking{pointer-events:auto;cursor:pointer}
+/* falling, it drops behind the window rather than over its corner */
+.peek.falling{z-index:0}
+.window{position:relative;z-index:1;border-radius:12px;overflow:hidden;background:#0e0d12;box-shadow:0 40px 90px -30px rgba(5,2,20,.85),0 0 0 1px rgba(255,255,255,.1)}
+.window img{width:100%;aspect-ratio:16/10;object-fit:cover;object-position:left top}
+/* themes: the window above, repainted */
+/* the dots stay put; the name of the one shown sits centred beneath them */
+.themes{display:flex;flex-direction:column;align-items:center;gap:12px;margin-top:22px}
+.dots{display:flex;gap:10px}
+.dots button{width:22px;height:22px;padding:0;border-radius:50%;cursor:pointer;background:radial-gradient(circle,var(--a) 0 3px,var(--b) 3.5px);border:1px solid rgba(255,255,255,.18);transition:transform .15s}
+.dots button:hover{transform:scale(1.15)}
+.dots button[aria-checked="true"]{box-shadow:0 0 0 2px var(--bg),0 0 0 3.5px var(--ink)}
+.tname{font-size:14px;line-height:20px;color:var(--faint);text-align:center}
+/* read, review, run: one window held still while the page scrolls past it */
+.tour{height:300vh;background:var(--raise)}
+.tour .pin{position:sticky;top:0;height:100vh;max-width:calc(1240px + 2 * max(5vw,16px));margin-inline:auto;padding-inline:max(5vw,16px);display:grid;grid-template-columns:minmax(0,.7fr) minmax(0,2fr);gap:clamp(24px,4vw,64px);align-items:center}
+.words{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+.words li{font-size:clamp(40px,5.6vw,80px);font-weight:600;letter-spacing:-.03em;line-height:1.08;color:#3a3a3a;transition:color .4s}
+.words li.on{color:var(--ink)}
+.frames{position:relative;aspect-ratio:2480/1509;max-height:calc(100vh - 80px);border-radius:12px;overflow:hidden;background:#0e0d12;box-shadow:0 30px 70px -30px rgba(0,0,0,.8),0 0 0 1px rgba(255,255,255,.1)}
+.frames figure{position:absolute;inset:0;margin:0;opacity:0}
+.frames figure.on{opacity:1}
+.frames .pic{position:absolute;inset:0;overflow:hidden}
+.frames img{width:100%;height:100%;object-fit:cover;object-position:left top}
+.frames figcaption{display:none}
+.btn .apple{margin-top:-3px}
+/* the close, one row across the width: the weight, what it means, where to get it */
+.end{padding-block:clamp(48px,6vw,88px)}
+.end .row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:clamp(24px,4vw,64px);align-items:center}
+.end .big{font-weight:700;font-size:clamp(76px,8.6vw,120px);line-height:.88;letter-spacing:-.06em;white-space:nowrap}
+.end .big small{font-size:.3em;font-weight:600;letter-spacing:-.01em;margin-left:.12em}
+.end h2{margin-bottom:10px}
+.end p{font-size:clamp(18px,1.6vw,21px);color:var(--soft);max-width:26em}
+.end p a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--faint);text-underline-offset:3px}
+.end p a:hover{text-decoration-color:currentColor}
+.end .get{display:grid;justify-items:center;gap:10px}
+@keyframes rise{from{opacity:0;transform:translateY(28px)}}
+@media (prefers-reduced-motion:no-preference){
+.rise{animation:rise .9s cubic-bezier(.2,.7,.2,1) var(--d,0s) both}
+.js .reveal{opacity:0;transform:translateY(32px);transition:opacity .8s ease,transform .8s cubic-bezier(.2,.7,.2,1)}
+.js .reveal.in{opacity:1;transform:none}}
+@media(max-width:900px){
+  /* centred, like the hero above */
+  .end .row{grid-template-columns:minmax(0,1fr);gap:20px;justify-items:center;text-align:center}.end p{margin-inline:auto}
+  .end .get{width:100%;margin-top:8px}.end .get .btn{width:min(100%,300px);justify-content:center}
+  .ask{flex-direction:column;justify-content:center;text-align:center}.ask > span{margin-right:0}
+  .tour{height:auto;padding-block:clamp(56px,8vw,112px)}.tour .pin{position:static;height:auto;grid-template-columns:minmax(0,1fr)}.words{display:none}
+  .frames{aspect-ratio:auto;max-height:none;overflow:visible;background:none;box-shadow:none;display:grid;gap:40px}
+  /* one picture holds all three: the file, its review and the terminal */
+  .frames figure:not(:last-child){display:none}
+  .frames figure{position:relative;opacity:1}.frames figcaption{display:block;font-size:34px;font-weight:600;line-height:1.05;letter-spacing:-.03em;margin-bottom:28px;text-align:center}
+  .frames .pic{position:relative;aspect-ratio:2480/1509;border-radius:12px;box-shadow:0 0 0 1px rgba(255,255,255,.1)}}
+</style>
+</head>
+<body>
+
+<div class="corner" aria-hidden="true"><svg viewBox="14 32 272 226" width="34" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"><path d="M40 190 C40 90 90 40 150 40 C210 40 260 90 260 190 C280 196 284 222 262 232 C246 240 232 230 222 222 C210 246 186 246 176 226 C168 248 132 248 124 226 C114 246 90 246 78 222 C68 230 54 240 38 232 C16 222 20 196 40 190 Z"/><path d="M118 118 V152 M182 118 V152"/></svg></div>
+<header class="band hero" id="top">
+  <div class="wrap">
+    <div class="top">
+      <h1 class="rise">A <em class="settle">quiet</em> place <span>to read code.</span></h1>
+      <div class="side rise" style="--d:.15s">
+        <p class="lede">Barely an editor, mostly a viewer. Small, quick, and out of your way.</p>
+        <div class="cta"><a class="btn main" href="https://github.com/tokudayo/ina/releases/latest"><svg class="apple" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>Download for macOS</a><a class="btn quiet" href="https://github.com/tokudayo/ina"><svg viewBox="0 0 16 16" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>Source code</a></div>
+      </div>
+    </div>
+    <div class="preview rise" style="--d:.35s">
+      <div class="peek" aria-hidden="true"><svg viewBox="14 32 272 226" fill="none" stroke="currentColor" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M40 190 C40 90 90 40 150 40 C210 40 260 90 260 190 C280 196 284 222 262 232 C246 240 232 230 222 222 C210 246 186 246 176 226 C168 248 132 248 124 226 C114 246 90 246 78 222 C68 230 54 240 38 232 C16 222 20 196 40 190 Z" fill="var(--bg)"/>
+        <path d="M118 118 V152 M182 118 V152"/>
+      </svg></div>
+      <div class="window"><img id="shot" src="shots/ink.jpg" width="2480" height="1509" alt="Ina, in its own Ina Ink theme, showing a TypeScript file with changed lines marked, the project's files beside it and a terminal below running git log and git diff."></div>
+    </div>
+    <div class="themes rise" style="--d:.5s"><div class="dots" role="radiogroup" aria-label="Theme"><button type="button" role="radio" aria-checked="true" aria-label="Ina Ink" data-shot="ina-ink" data-name="Ina Ink" style="--b:#0e0d12;--a:#bdb4e6"></button><button type="button" role="radio" aria-checked="false" aria-label="Tokyo Night" data-shot="tokyo-night" data-name="Tokyo Night" style="--b:#1a1b26;--a:#7aa2f7"></button><button type="button" role="radio" aria-checked="false" aria-label="Ina Midnight" data-shot="ina-midnight" data-name="Ina Midnight" style="--b:#000000;--a:#6f9bf5"></button><button type="button" role="radio" aria-checked="false" aria-label="Nord" data-shot="nord" data-name="Nord" style="--b:#2e3440;--a:#88c0d0"></button><button type="button" role="radio" aria-checked="false" aria-label="Rosé Pine" data-shot="rose-pine" data-name="Rosé Pine" style="--b:#191724;--a:#c4a7e7"></button><button type="button" role="radio" aria-checked="false" aria-label="Gruvbox Dark" data-shot="gruvbox-dark" data-name="Gruvbox Dark" style="--b:#282828;--a:#d79921"></button><button type="button" role="radio" aria-checked="false" aria-label="Ina Paper" data-shot="ina-paper" data-name="Ina Paper" style="--b:#faf5ea;--a:#a8641f"></button><button type="button" role="radio" aria-checked="false" aria-label="Solarized Light" data-shot="solarized-light" data-name="Solarized Light" style="--b:#fdf6e3;--a:#268bd2"></button><button type="button" role="radio" aria-checked="false" aria-label="Catppuccin Latte" data-shot="catppuccin-latte" data-name="Catppuccin Latte" style="--b:#eff1f5;--a:#8839ef"></button></div><span class="tname" id="tname" aria-live="polite">Ina Ink</span></div>
+  </div>
+</header>
+
+<section class="tour" id="tour" aria-label="What Ina does">
+  <div class="pin">
+    <ol class="words" aria-hidden="true"><li class="on">Read.</li><li>Review.</li><li>Run.</li></ol>
+    <div class="frames">
+      <figure class="on"><figcaption>Read.</figcaption><div class="pic"><img src="shots/ink-read.jpg" width="2480" height="1509" alt="A TypeScript file open in Ina, with changed lines marked." loading="lazy"></div></figure>
+      <figure><figcaption>Review.</figcaption><div class="pic"><img src="shots/ink-review.jpg" width="2480" height="1509" alt="A review of uncommitted changes: added and removed lines, and the change within a line highlighted." loading="lazy"></div></figure>
+      <figure><figcaption>Read. Review. Run.</figcaption><div class="pic"><img src="shots/ink-run.jpg" width="2480" height="1509" alt="A review of uncommitted changes open beside the file it came from, with the terminal below showing git output in colour." loading="lazy"></div></figure>
+    </div>
+  </div>
+</section>
+
+<section class="band end" id="install" aria-labelledby="end-h">
+  <div class="wrap reveal">
+    <div class="row">
+      <div class="big">120<small>MB</small></div>
+      <div>
+        <h2 id="end-h">of memory, at idle.</h2>
+        <p>Native, built on <a href="https://github.com/anomalyco/rune">Rune</a>.</p>
+      </div>
+      <div class="get">
+        <a class="btn main" href="https://github.com/tokudayo/ina/releases/latest"><svg class="apple" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>Download</a>
+      </div>
+    </div>
+    <div class="ask"><span>Wary of a small project? Have your agent check it.</span><button type="button" data-prompt="audit"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg><span>Copy audit prompt</span></button></div>
+  </div>
+</section>
+
+
+<script>
+{
+  document.documentElement.classList.add("js");
+  const seen = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting) { e.target.classList.add("in"); seen.unobserve(e.target); } }, { rootMargin: "0px 0px -8% 0px" });
+  for (const el of document.querySelectorAll(".reveal")) seen.observe(el);
+
+  // Themes: a dot repaints the window above it.
+  const shot = document.getElementById("shot"), tname = document.getElementById("tname");
+  const dots = [...document.querySelectorAll(".dots button")];
+  const src = b => b.dataset.shot === "ina-ink" ? "shots/ink.jpg" : `shots/themes/${b.dataset.shot}.jpg`;
+  const pick = b => {
+    for (const d of dots) d.setAttribute("aria-checked", d === b);
+    shot.src = src(b); shot.alt = `Ina in the ${b.dataset.name} theme`;
+    tname.textContent = b.dataset.name;
+  };
+  let warm = false;
+  document.querySelector(".dots").addEventListener("pointerenter", () => {
+    if (warm) return; warm = true;
+    for (const d of dots) new Image().src = src(d);
+  });
+  for (const d of dots) d.addEventListener("click", () => pick(d));
+
+  // A prompt to paste into one's own coding agent, which audits the source.
+  const prompts = {
+    audit: `Please do a security audit of Ina, a small open-source Mac app for reading code, before I install it: https://github.com/tokudayo/ina
+
+Clone the repository and read the source yourself. Don't take the README or code comments on trust. Look at:
+1. The network: everything that connects to the internet or downloads something, and where to. This includes the build (packaging/bundle.sh, any build.rs) and the Go and TypeScript plugins, which can install language servers.
+2. Running programs: everywhere it starts a process (git, language servers, the built-in terminal, plugin tools), and whether a repository I open could make it run something I didn't ask for.
+3. Files: what it reads or writes outside the project I open, such as settings, data and caches.
+4. Data leaving my machine: any telemetry, analytics, crash reporting or other uploads.
+5. Dependencies: Cargo.toml and Cargo.lock, especially git dependencies and the revisions they pin.
+
+Report what you find with file paths and line numbers, rate each finding by severity, and tell me plainly if you found nothing concerning.`,
+  };
+  for (const b of document.querySelectorAll(".ask button")) {
+    const label = b.querySelector("span"), was = label.textContent;
+    b.addEventListener("click", async () => {
+      const text = prompts[b.dataset.prompt];
+      try { await navigator.clipboard.writeText(text); }
+      catch {
+        // Without the clipboard API, the old way: a selected text box.
+        const t = Object.assign(document.createElement("textarea"), { value: text });
+        t.style.cssText = "position:fixed;opacity:0"; document.body.append(t); t.select();
+        document.execCommand("copy"); t.remove();
+      }
+      label.textContent = "Copied";
+      clearTimeout(b.reset); b.reset = setTimeout(() => label.textContent = was, 2200);
+    });
+  }
+
+  // Read, review, run: which third of the tour the page has scrolled through.
+  const tour = document.getElementById("tour"), words = [...tour.querySelectorAll(".words li")], frames = [...tour.querySelectorAll(".frames figure")];
+  let showing = 0;
+  const follow = () => {
+    const r = tour.getBoundingClientRect(), span = r.height - innerHeight;
+    const i = span > 0 ? Math.min(2, Math.max(0, Math.floor(-r.top / span * 3))) : 0;
+    if (i === showing) return;
+    showing = i;
+    words.forEach((w, k) => w.classList.toggle("on", k === i));
+    frames.forEach((f, k) => f.classList.toggle("on", k === i));
+  };
+  addEventListener("scroll", () => requestAnimationFrame(follow), { passive: true });
+  // On a wide screen the tour swaps between all three pictures, so once the page has loaded they
+  // are fetched and decoded ahead of time and none of them flickers in the first time it shows.
+  // A narrow screen shows only the last, and leaves it to load lazily.
+  const ready = () => {
+    if (!matchMedia("(min-width: 901px)").matches) return;
+    for (const img of tour.querySelectorAll("img")) { img.loading = "eager"; img.decode().catch(() => {}); }
+  };
+  if (document.readyState === "complete") ready(); else addEventListener("load", ready, { once: true });
+
+  // The jellyfish. It floats about the hero; coming down close to the window's top edge, it
+  // lands and walks along it this way and that. Pressed, it flies up again. Walking over either
+  // end, it falls, and turns up again, still, as a mark in the top corner of the page; pressed
+  // there, it jumps out of "quiet" once more. It bounces off the hero's words
+  // and button. Positions are from the window's top left corner.
+  const hero = document.querySelector(".hero"), preview = document.querySelector(".preview"), jelly = preview.querySelector(".peek");
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches && matchMedia("(min-width: 901px)").matches) {
+    const rand = (a, b) => a + Math.random() * (b - a), clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+    const from = jelly.getBoundingClientRect(), start = preview.getBoundingClientRect();
+    const pos = { x: from.left - start.left, y: from.top - start.top }, vel = { x: 0, y: 0 };
+    let w = from.width, h = from.height, room = { x0: 0, x1: 0, y0: 0 }, edge = 0;
+    // Once "quiet" has settled it jumps up out of the word, as out of a box, and floats a while
+    // before it may land.
+    let mode = "hatch", born = 0, goal = null, calm = 6, beat = 0, tilt = 0, spin = 0;
+    let dir = 1, pace = 0, until = 0, last = 0, frame = 0;
+    // What it bounces off: the title and the line under it, each as tight as its words are, and
+    // the button. It passes through them only on its way up out of "quiet".
+    const solid = [...hero.querySelectorAll(".top h1, .top .lede, .top .cta .btn")];
+    let blocks = [], ghost = true, squish = 0;
+    const words = el => {
+      if (el.classList.contains("btn")) return el.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(el);
+      const all = [...range.getClientRects()].filter(f => f.width);
+      return { left: Math.min(...all.map(f => f.left)), right: Math.max(...all.map(f => f.right)), top: Math.min(...all.map(f => f.top)), bottom: Math.max(...all.map(f => f.bottom)) };
+    };
+    const hit = (x, y, pad = 0) => blocks.find(b => x + w > b.x0 - pad && x < b.x1 + pad && y + h > b.y0 - pad && y < b.y1 + pad);
+    const measure = () => {
+      const r = preview.getBoundingClientRect(), hr = hero.getBoundingClientRect();
+      // Its own size, whatever it is turned or scaled to just now.
+      w = jelly.offsetWidth; h = jelly.offsetHeight; edge = r.width;
+      // The hero, from its top down to the window's top edge.
+      room = { x0: hr.left - r.left, x1: hr.right - r.left - w, y0: hr.top - r.top + 16, top: r.top + scrollY };
+      blocks = solid.map(words).map(b => ({ x0: b.left - r.left, x1: b.right - r.left, y0: b.top - r.top, y1: b.bottom - r.top }));
+    };
+    // Somewhere not far off in the hero; now and then right down on the window, so that it lands.
+    // Never somewhere in the words.
+    const pickGoal = (reach = 320, top = -h * 1.4) => {
+      for (let i = 0; i < 16; i++) {
+        const x = clamp(pos.x + rand(-reach, reach), room.x0, room.x1);
+        // A landing aims a little below the edge, so that it comes right down onto it.
+        goal = !calm && Math.random() < 0.35 && top > -h * 2 ? { x: clamp(x, 0, edge - w), y: -h + 8, land: true } : { x, y: rand(room.y0, top) };
+        if (!hit(goal.x, goal.y, 16)) return;
+      }
+    };
+    const takeOff = () => {
+      if (mode !== "walk") return;
+      mode = "float"; calm = 3; vel.y = -220; vel.x = rand(-60, 60);
+      pickGoal(250, -h * 2.5);
+      jelly.classList.remove("walking");
+    };
+    jelly.addEventListener("click", takeOff);
+    const corner = document.querySelector(".corner");
+    corner.addEventListener("click", () => {
+      if (mode !== "gone") return;
+      corner.classList.remove("shown");
+      mode = "hatch"; born = 1; goal = null; calm = 6; ghost = true; squish = 0; tilt = spin = 0; vel.x = vel.y = 0;
+      jelly.classList.remove("falling");
+      if (!frame) { last = 0; frame = requestAnimationFrame(step); }
+    });
+    measure();
+    const word = document.querySelector(".hero .settle");
+    jelly.style.transform = "scale(0)";
+    jelly.classList.add("swim");
+    new ResizeObserver(() => { measure(); if (mode === "walk") pos.y = -h; }).observe(preview);
+
+    const step = t => {
+      const dt = Math.min(0.05, (t - (last || t)) / 1000); last = t;
+      let bob = 0, sx = 1, sy = 1;
+      if (mode === "hatch") {
+        born += dt;
+        if (born < 1.4) { frame = requestAnimationFrame(step); return; }
+        if (!goal) {
+          measure();
+          const q = word.getBoundingClientRect(), r = preview.getBoundingClientRect();
+          // From the top of the word rather than its middle, so that it is soon seen.
+          pos.x = q.left + q.width / 2 - r.left - w / 2; pos.y = q.top + q.height * 0.2 - r.top - h / 2;
+          // Always up and well off to one side, so that it clears the words rather than landing on
+          // them; which side, and how hard, by chance.
+          const side = Math.random() < 0.5 ? -1 : 1;
+          vel.x = side * rand(60, 100); vel.y = -rand(90, 150);
+          goal = { x: clamp(pos.x + side * rand(160, 280), room.x0, room.x1), y: Math.max(room.y0, pos.y - rand(60, 180)) };
+        }
+        pos.x += vel.x * dt; pos.y += vel.y * dt;
+        // Out it pops, a little too big, then its own size.
+        const t = Math.min(1, (born - 1.4) / 0.4), c = 1.70158;
+        const g = 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2;
+        jelly.style.transform = `translate3d(${pos.x}px,${pos.y}px,0) scale(${g})`;
+        if (t === 1) mode = "float";
+        frame = requestAnimationFrame(step);
+        return;
+      }
+      if (mode === "float") {
+        calm = Math.max(0, calm - dt);
+        if (!goal || (Math.hypot(goal.x - pos.x, goal.y - pos.y) < 24 && !(goal.land && !calm))) pickGoal();
+        // Going to land, it keeps above the edge until it is over the window.
+        const over = pos.x > 0 && pos.x < edge - w, gy = goal.land && !over ? Math.min(goal.y, -h - 40) : goal.y;
+        const dx = goal.x - pos.x, dy = gy - pos.y, d = Math.hypot(dx, dy) || 1, speed = 70;
+        const k = Math.min(1, dt * 0.8);
+        vel.x += (dx / d * speed - vel.x) * k; vel.y += (dy / d * speed - vel.y) * k;
+        pos.x += vel.x * dt; pos.y += vel.y * dt;
+        // Into a word: out the shortest way, and off it.
+        const b = hit(pos.x, pos.y);
+        if (!b) ghost = false;
+        else if (ghost) vel.y = Math.min(vel.y, -80);
+        else {
+          const push = [[b.x0 - w - pos.x, 0], [b.x1 - pos.x, 0], [0, b.y0 - h - pos.y], [0, b.y1 - pos.y]]
+            .sort((m, n) => Math.abs(m[0] + m[1]) - Math.abs(n[0] + n[1]))[0];
+          pos.x += push[0]; pos.y += push[1];
+          if (push[0]) vel.x = Math.sign(push[0]) * Math.max(40, Math.abs(vel.x) * 0.9);
+          else vel.y = Math.sign(push[1]) * Math.max(40, Math.abs(vel.y) * 0.9);
+          squish = 0.18;
+          pickGoal();
+        }
+        beat += dt * 2.4;
+        squish = Math.max(0, squish - dt * 0.9);
+        const p = Math.sin(beat); bob = p * 3; sx = 1 + p * 0.04 + squish; sy = 1 - p * 0.04 - squish;
+        tilt += (clamp(vel.x / speed * 14, -14, 14) - tilt) * Math.min(1, dt * 4);
+        // Coming down onto the window's top edge: it lands where it touches.
+        if (!calm && vel.y > 0 && pos.y + bob >= -h && pos.y < -h + 10 && over) {
+          mode = "walk"; pos.y = -h; vel.x = vel.y = 0; until = 0; jelly.classList.add("walking");
+        }
+      } else if (mode === "walk") {
+        // Now walking, now still, now the other way.
+        until -= dt;
+        if (until <= 0) {
+          const r = Math.random();
+          if (r < 0.25) pace = 0; else { if (r < 0.55) dir = -dir; pace = rand(30, 55); }
+          until = pace ? rand(1.5, 4) : rand(0.6, 1.6);
+        }
+        pos.x += dir * pace * dt;
+        beat += dt * (pace ? 9 : 2);
+        bob = pace ? -Math.abs(Math.sin(beat)) * 4 : Math.sin(beat) * 1.5;
+        tilt += ((pace ? Math.sin(beat) * 5 + dir * 4 : 0) - tilt) * Math.min(1, dt * 8);
+        // Over an end: it falls.
+        const mid = pos.x + w / 2;
+        if (mid < 0 || mid > edge) {
+          mode = "fall"; vel.x = dir * Math.max(pace, 60); vel.y = -60; spin = dir * rand(90, 200);
+          jelly.classList.remove("walking"); jelly.classList.add("falling");
+        }
+      } else {
+        vel.y += 1400 * dt; pos.x += vel.x * dt; pos.y += vel.y * dt; tilt += spin * dt;
+        // Below the bottom of the screen: gone. Worked out from the scroll, so nothing on the page
+        // is measured while it falls.
+        if (room.top + pos.y - scrollY > innerHeight + 40) {
+          mode = "gone"; frame = 0; jelly.style.transform = "scale(0)";
+          // It comes back to rest in the top corner, where the page's mark would be.
+          corner.classList.add("shown");
+          return;
+        }
+      }
+      jelly.style.transform = `translate3d(${pos.x}px,${pos.y + bob}px,0) rotate(${tilt}deg) scale(${sx},${sy})`;
+      frame = requestAnimationFrame(step);
+    };
+    new IntersectionObserver(([e]) => {
+      if (mode === "gone") return;
+      if (e.isIntersecting && !frame) { last = 0; frame = requestAnimationFrame(step); }
+      else if (!e.isIntersecting && frame && mode !== "fall") { cancelAnimationFrame(frame); frame = 0; }
+    }).observe(hero);
+  }
+}
+</script>
+</body>
+</html>

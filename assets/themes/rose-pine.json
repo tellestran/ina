@@ -1,0 +1,126 @@
+{
+  "name": "Rosé Pine",
+  "type": "dark",
+  "credit": "Colours from Rosé Pine, by Rosé Pine, MIT",
+  "colors": {
+    "editor.background": "#191724",
+    "editor.foreground": "#e0def4",
+    "sideBar.background": "#1f1d2e",
+    "sideBar.foreground": "#e0def4",
+    "sideBar.border": "#26233a",
+    "statusBar.background": "#1f1d2e",
+    "statusBar.foreground": "#908caa",
+    "tab.inactiveBackground": "#1f1d2e",
+    "tab.inactiveForeground": "#908caa",
+    "editorLineNumber.foreground": "#6e6a86",
+    "editor.selectionBackground": "#403d52",
+    "list.activeSelectionBackground": "#26233a",
+    "list.hoverBackground": "#21202e",
+    "focusBorder": "#c4a7e7",
+    "terminal.background": "#1f1d2e",
+    "terminal.ansiBlack": "#26233a",
+    "terminal.ansiRed": "#eb6f92",
+    "terminal.ansiGreen": "#31748f",
+    "terminal.ansiYellow": "#f6c177",
+    "terminal.ansiBlue": "#9ccfd8",
+    "terminal.ansiMagenta": "#c4a7e7",
+    "terminal.ansiCyan": "#ebbcba",
+    "terminal.ansiWhite": "#e0def4",
+    "terminal.ansiBrightBlack": "#6e6a86",
+    "terminal.ansiBrightRed": "#eb6f92",
+    "terminal.ansiBrightGreen": "#31748f",
+    "terminal.ansiBrightYellow": "#f6c177",
+    "terminal.ansiBrightBlue": "#9ccfd8",
+    "terminal.ansiBrightMagenta": "#c4a7e7",
+    "terminal.ansiBrightCyan": "#ebbcba",
+    "terminal.ansiBrightWhite": "#e0def4"
+  },
+  "tokenColors": [
+    {
+      "scope": [
+        "comment"
+      ],
+      "settings": {
+        "foreground": "#6e6a86"
+      }
+    },
+    {
+      "scope": [
+        "keyword",
+        "storage"
+      ],
+      "settings": {
+        "foreground": "#31748f"
+      }
+    },
+    {
+      "scope": [
+        "string"
+      ],
+      "settings": {
+        "foreground": "#f6c177"
+      }
+    },
+    {
+      "scope": [
+        "constant"
+      ],
+      "settings": {
+        "foreground": "#ebbcba"
+      }
+    },
+    {
+      "scope": [
+        "entity.name.type",
+        "support.type",
+        "support.class"
+      ],
+      "settings": {
+        "foreground": "#9ccfd8"
+      }
+    },
+    {
+      "scope": [
+        "entity.name.function",
+        "support.function"
+      ],
+      "settings": {
+        "foreground": "#ebbcba"
+      }
+    },
+    {
+      "scope": [
+        "variable.other.property",
+        "support.type.property-name"
+      ],
+      "settings": {
+        "foreground": "#c4a7e7"
+      }
+    },
+    {
+      "scope": [
+        "punctuation",
+        "keyword.operator"
+      ],
+      "settings": {
+        "foreground": "#908caa"
+      }
+    },
+    {
+      "scope": [
+        "entity.other.attribute-name"
+      ],
+      "settings": {
+        "foreground": "#c4a7e7"
+      }
+    },
+    {
+      "scope": [
+        "markup.heading"
+      ],
+      "settings": {
+        "foreground": "#eb6f92"
+      }
+    }
+  ]
+}

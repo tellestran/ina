@@ -1,0 +1,10 @@
+/target
+.DS_Store
+/dist
+/.internal-docs/
+/.claude/launch.json
+/.wrangler/
+/.dev.vars
+/.dev.vars.*
+/.env
+/.env.*
