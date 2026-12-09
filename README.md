@@ -10,7 +10,7 @@
   <img src="site/shots/ink.jpg" alt="Ina showing a TypeScript file with changed lines marked, the project's files beside it, and a terminal below.">
 </p>
 
-A small, native Mac app for reading code and reviewing Git changes.
+A small, native code editor for Mac, made for reading code and reviewing Git changes. It idles at about 90 MB.
 
 ## Install
 
@@ -18,6 +18,7 @@ You'll need an Apple silicon Mac running macOS 13 or later.
 
 1. Download the latest `.dmg` from the [Releases](https://github.com/tokudayo/ina/releases/latest) page.
 2. Open it and drag **Ina** into **Applications**.
+3. On first launch, open Ina once, then choose **Open Anyway** in System Settings → Privacy & Security.
 
 ## Build it yourself
 
