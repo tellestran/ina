@@ -6,6 +6,7 @@
 - Set `INA_CONFIG_DIR` and `INA_DATA_DIR` to temporary directories when launching a development build to isolate settings, sessions, and plugins.
 - Update all Rune dependency revisions and Cargo patch revisions together.
 - Releases are built and published from a Mac, not CI: run `./packaging/release.sh` on a clean, pushed `main`. It tests, builds, tags `v<version>` with the disk image's SHA-256, publishes the image and `SHA256SUMS`, and checks the published copy.
+- After publishing a release, update every macOS download button in `site/index.html` to link directly to the verified DMG. When changing the landing page, check that each download link works with JavaScript disabled.
 
 ## App-wide conventions
 
