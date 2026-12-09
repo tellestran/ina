@@ -3,9 +3,38 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ina for Mac</title>
-<meta name="description" content="Ina is a native macOS app for reading code and reviewing Git changes, with light editing and a real terminal. It idles at about 90 MB.">
+<title>Ina: a lightweight code editor for Mac</title>
+<meta name="description" content="Ina is a lightweight, native code editor for macOS, built for reading code and reviewing Git changes, with a real terminal. It idles at about 90 MB.">
+<link rel="canonical" href="https://ina.tkdy.dev/">
 <link rel="icon" href="favicon.png">
+<meta name="theme-color" content="#0c0b10">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ina">
+<meta property="og:url" content="https://ina.tkdy.dev/">
+<meta property="og:title" content="Ina: a quiet place to read code">
+<meta property="og:description" content="A small, native code editor for Mac, built for reading code and reviewing Git changes, with a real terminal. About 90 MB at idle.">
+<meta property="og:image" content="https://ina.tkdy.dev/shots/ink.jpg">
+<meta property="og:image:width" content="2480">
+<meta property="og:image:height" content="1509">
+<meta property="og:image:alt" content="Ina showing a TypeScript file with changed lines marked, the project's files beside it and a terminal below.">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Ina",
+  "url": "https://ina.tkdy.dev/",
+  "description": "A lightweight, native code editor for macOS, built for reading code and reviewing Git changes, with a real terminal.",
+  "featureList": ["Git diff review, unified or side by side", "Find and replace", "Multiple cursors", "Language servers through plugins", "Built-in terminal", "Git worktrees"],
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS",
+  "processorRequirements": "Apple Silicon (arm64)",
+  "downloadUrl": "https://github.com/tokudayo/ina/releases/latest",
+  "image": "https://ina.tkdy.dev/shots/ink.jpg",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "codeRepository": "https://github.com/tokudayo/ina"
+}
+</script>
 <style>
 /* VOICE occasion: a product launch, confident and quiet, like the app
    IDEA the app's own icon world: a white jellyfish drifting in near-black water, light because it carries nothing
@@ -128,7 +157,7 @@ p{margin:0}
     <div class="top">
       <h1 class="rise">A <em class="settle">quiet</em> place <span>to read code.</span></h1>
       <div class="side rise" style="--d:.15s">
-        <p class="lede">Barely an editor, mostly a viewer. Small, quick, and out of your way.</p>
+        <p class="lede">A small code editor, made for reading. Quick, and out of your way.</p>
         <div class="cta"><a class="btn main" data-dmg href="https://github.com/tokudayo/ina/releases/download/v0.1.0/Ina-0.1.0-arm64.dmg"><svg class="apple" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>Download for macOS</a><a class="btn quiet" href="https://github.com/tokudayo/ina"><svg viewBox="0 0 16 16" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>Source code</a></div>
       </div>
     </div>
@@ -212,7 +241,7 @@ updateDownloadLinks();
 
   // A prompt to paste into one's own coding agent, which audits the source.
   const prompts = {
-    audit: `Please do a security audit of Ina, a small open-source Mac app for reading code, before I install it: https://github.com/tokudayo/ina
+    audit: `Please do a security audit of Ina, a small open-source code editor for Mac, before I install it: https://github.com/tokudayo/ina
 
 Clone the repository and read the source yourself. Don't take the README or code comments on trust. Look at:
 1. The network: everything that connects to the internet or downloads something, and where to. This includes the build (packaging/bundle.sh, any build.rs) and the Go and TypeScript plugins, which can install language servers.
