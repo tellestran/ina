@@ -6,10 +6,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "6f676b65df13a536eadca
 
 [package]
 name = "ina"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "A minimal native code viewer built on Rune"
+description = "A small native code editor built on Rune"
 
 [features]
 # Headless rendering flags (--snap, --script, --tree) in release builds.
@@ -28,6 +28,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 unicode-segmentation = "1"
+# Moving files to the Trash. Rune already builds it.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 # Cargo does not inherit patches from a dependency: keep these on the same rev as Rune.
 [patch.crates-io]

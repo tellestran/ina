@@ -25,6 +25,8 @@ const MAX_LINE: usize = 400;
 #[derive(Default)]
 pub struct Find {
     pub edit: TextEdit,
+    /// What matches are replaced with, while that is shown.
+    pub replace: Option<TextEdit>,
     pub hits: Vec<Hit>,
     pub at: usize,
     /// What `hits` are for.
@@ -55,7 +57,7 @@ impl Find {
 }
 
 /// Capitals are told apart once the query has one.
-fn exact(query: &str) -> bool {
+pub fn exact(query: &str) -> bool {
     query.chars().any(char::is_uppercase)
 }
 

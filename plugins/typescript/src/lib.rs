@@ -82,7 +82,7 @@ impl LanguageServer for Server {
         {
             return Ok(launch(bin, &format!("{v}{note}")));
         }
-        Err(format!("no TypeScript 7{note}: ina plugin enable typescript"))
+        Err(format!("no TypeScript 7{note}: install it in Settings → Plugins"))
     }
 }
 

@@ -1,6 +1,6 @@
 //! The app's state, and what happens to it.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use ina_plugin::{LanguageServer, Launch, Plugin, Project, Registry};
+use ina_plugin::{LanguageServer, Launch, Plugin, Project, Registry, Tool};
 use notify::{RecursiveMode, Watcher};
 use rune_kit::diff::DiffMode;
 use rune::{FileDialogOptions, Ime, KeyEvent, Tx, Waker};
@@ -28,11 +28,12 @@ use crate::settings::view::Settings;
 use crate::terminal::{self, Terminal};
 use crate::theme::{self, Theme};
 use crate::plugins;
-use crate::workspace::{self, Listing, Server, ServerState, TabRef, Workspace};
+use crate::workspace::{self, Listing, Need, Server, ServerState, TabRef, Workspace};
 
 pub enum Msg {
     Project { root: PathBuf, trees: Vec<Worktree>, activate: Option<PathBuf> },
-    Scanned { root: PathBuf, listing: Listing, changes: Changes, commits: Vec<git::Commit>, trees: Vec<Worktree> },
+    /// What a scan looked at again, as its [`Need`] asked.
+    Scanned { root: PathBuf, listing: Option<Listing>, changes: Option<Changes>, commits: Option<Vec<git::Commit>>, trees: Option<Vec<Worktree>> },
     Blamed { path: PathBuf, blame: git::Blame },
     Loaded { path: PathBuf, content: Box<Loaded> },
     Saved { path: PathBuf, text: Arc<String>, result: crate::save::SaveResult },
@@ -48,6 +49,20 @@ pub enum Msg {
     ReviewWritten { root: PathBuf, kind: Kind, path: PathBuf, error: Option<String> },
     Files { root: PathBuf, files: Vec<String> },
     Searched { seq: u64, title: String, results: Vec<Found>, more: bool },
+    /// The plugins that are on and can install something they lack, with what it is.
+    /// Answers the check numbered so.
+    Missing(u64, Vec<(&'static str, String)>),
+    Installed { plugin: &'static str, result: Result<(), String> },
+    /// A file or folder was made, renamed or trashed.
+    Fs { root: PathBuf, result: Result<crate::files::Done, String> },
+}
+
+/// What a plugin that is on can install and hasn't.
+pub struct Missing {
+    /// What installing does, with where from and how big.
+    pub about: String,
+    pub installing: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +195,10 @@ pub struct App {
     on: BTreeSet<String>,
     /// What the ones that are on add.
     pub registry: Registry,
+    /// What they could install and haven't, by plugin.
+    pub missing: BTreeMap<&'static str, Missing>,
+    /// The last check for it: an older one's answer may predate an install.
+    checked: u64,
     pub file: File,
     pub keys: Keymap,
     pub settings: Option<Settings>,
@@ -220,6 +239,8 @@ pub struct App {
 }
 
 const SETTLE: f64 = 0.15;
+/// How often a worktree out of sight looks at its changes again while they change.
+const BACKGROUND: f64 = 2.0;
 
 impl App {
     pub fn new() -> App {
@@ -233,7 +254,7 @@ impl App {
             mono: family(&cfg.font_family), cfg, saved: config::load_state(), theme: Rc::new(theme), preview: None, link: None, look: 1, spaces: Vec::new(), active: 0,
             tab: SidebarTab::Files, hover: None, note: None, scale: 2.0, term_focused: None, pane: None, confirm: None, waker: None, send, recv, watcher: None,
             watched: Vec::new(), dirty: None, dirty_paths: Vec::new(), dirty_config: false, loads: LoadQueue::default(), next: 1, clock: 0.0, screen: Vec::new(), generation: 0,
-            available, on: BTreeSet::new(), registry: Registry::default(), file, keys, settings: None, palette: None, find: None, search: Search::default(), history: History::default(), asked: None, pointer: None, careted: None, take_caret: false, code_focused: false,
+            available, on: BTreeSet::new(), registry: Registry::default(), missing: BTreeMap::new(), checked: 0, file, keys, settings: None, palette: None, find: None, search: Search::default(), history: History::default(), asked: None, pointer: None, careted: None, take_caret: false, code_focused: false,
             detached_diff: rune_kit::diff::DiffState::new(Vec::new()),
             detached_edit: rune::TextEdit::new(""),
             editor_tab: EditorTab::File, tab_shown: (0, EditorTab::File, 0, 0), zoom: 0.0, split: false, welcome_height: 0.0, blame: false, blaming: None, follow: None, lift: None,
@@ -249,6 +270,7 @@ impl App {
         self.cfg = self.file.schema.config(&self.file.values);
         self.on = plugins::enabled(&self.cfg);
         self.registry = plugins::load(&self.available, &self.on);
+        self.check_tools();
         let send = self.send.clone();
         self.watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
             let Ok(e) = e else { return };
@@ -291,6 +313,33 @@ impl App {
             {
                 w();
             }
+        });
+    }
+
+    fn tools(&self, plugin: Option<&str>) -> Vec<(&'static str, Arc<dyn Tool>)> {
+        self.registry.all::<dyn Tool>().filter(|t| plugin.is_none_or(|p| p == t.0)).collect()
+    }
+
+    /// Finds, off the UI thread, what the plugins that are on could install and haven't.
+    fn check_tools(&mut self) {
+        let tools = self.tools(None);
+        self.missing.retain(|p, m| m.installing && tools.iter().any(|t| t.0 == *p));
+        self.checked += 1;
+        let check = self.checked;
+        if !tools.is_empty() {
+            self.task(move || Msg::Missing(check, tools.iter().filter(|(p, t)| !t.installed(&plugins::home(p))).map(|(p, t)| (*p, t.describe())).collect()));
+        }
+    }
+
+    /// Installs what `plugin` lacks, as asked for in the settings.
+    pub fn install(&mut self, plugin: &'static str) {
+        let Some(m) = self.missing.get_mut(plugin).filter(|m| !m.installing) else { return };
+        (m.installing, m.error) = (true, None);
+        let tools = self.tools(Some(plugin));
+        self.task(move || {
+            let home = plugins::home(plugin);
+            let result = tools.iter().filter(|t| !t.1.installed(&home)).try_for_each(|t| t.1.install(&home));
+            Msg::Installed { plugin, result }
         });
     }
 
@@ -473,6 +522,8 @@ impl App {
             return;
         };
         w.used = stamp;
+        // Its full scan below covers what waited.
+        w.stale = false;
         // What was missing may have been installed since.
         w.servers.retain(|s| !matches!(s.state, ServerState::Failed(_)));
         self.active = i;
@@ -563,15 +614,24 @@ impl App {
         self.task(move || Msg::StageFinished { result: if stage { git::stage(&root, &paths) } else { git::unstage(&root, &paths) }, root, stage });
     }
 
-    fn scan(&mut self, i: usize) {
+    pub fn scan(&mut self, i: usize) { self.scan_for(i, Need::ALL) }
+
+    /// Looks again at what `need` names, after the scan running if there is one.
+    fn scan_for(&mut self, i: usize, need: Need) {
         let Some(w) = self.spaces.get_mut(i) else { return };
         if w.scanning {
-            w.rescan = true;
+            w.rescan |= need;
             return;
         }
         w.scanning = true;
         let (root, open) = (w.root().clone(), w.open_dirs.clone());
-        self.task(move || Msg::Scanned { listing: workspace::scan(&root, &open), changes: git::changes(&root), commits: git::log(&root, 60), trees: git::worktrees(&root), root });
+        self.task(move || Msg::Scanned {
+            listing: need.list.then(|| workspace::scan(&root, &open)),
+            changes: need.status.then(|| git::changes(&root)),
+            commits: need.history.then(|| git::log(&root, 60)),
+            trees: need.history.then(|| git::worktrees(&root)),
+            root,
+        });
     }
 
     pub fn open(&mut self, rel: &str, preview: bool, diff: bool) {
@@ -1171,6 +1231,10 @@ impl App {
             if clock >= due {
                 self.dirty = None;
                 changed |= self.refresh();
+                // A worktree out of sight waits its turn.
+                if let Some(due) = self.dirty {
+                    tx.wake_after(Duration::from_secs_f64((due - clock).max(0.0) + 0.005));
+                }
             } else {
                 tx.wake_after(Duration::from_secs_f64(due - clock + 0.005));
             }
@@ -1259,6 +1323,30 @@ impl App {
                 if let Some(i) = self.spaces.iter().position(|w| *w.root() == root) { self.scan(i); }
             }
             Msg::Note(s) => self.say(s),
+            Msg::Fs { root, result } => self.fs_done(&root, result),
+            Msg::Missing(check, found) => {
+                if check != self.checked {
+                    return false;
+                }
+                // One being installed keeps its entry.
+                for (plugin, about) in found {
+                    self.missing.entry(plugin).or_insert(Missing { about, installing: false, error: None });
+                }
+            }
+            Msg::Installed { plugin, result } => match result {
+                Ok(()) => {
+                    self.missing.remove(plugin);
+                    self.checked += 1;
+                    // What was missing is there now.
+                    for w in &mut self.spaces {
+                        w.servers.retain(|s| !matches!(s.state, ServerState::Failed(_)));
+                    }
+                    self.start_lsp();
+                }
+                Err(e) => if let Some(m) = self.missing.get_mut(plugin) {
+                    (m.installing, m.error) = (false, Some(e));
+                },
+            },
             Msg::Files { root, files } => {
                 let here = self.ws().is_some_and(|w| *w.root() == root);
                 let Some(p) = self.palette.as_mut().filter(|_| here) else { return false };
@@ -1288,14 +1376,22 @@ impl App {
                 let w = &mut self.spaces[i];
                 w.scanning = false;
                 let again = std::mem::take(&mut w.rescan);
-                w.changes = changes;
-                w.show_changes(self.cfg.changes_tree);
-                w.commits = commits;
-                w.relist(&listing);
-                let main = w.tree.main.clone();
-                self.set_trees(&main, trees);
-                if again && let Some(i) = self.spaces.iter().position(|w| *w.root() == root) {
-                    self.scan(i);
+                if let Some(changes) = changes {
+                    w.changes = changes;
+                    w.show_changes(self.cfg.changes_tree);
+                }
+                if let Some(commits) = commits {
+                    w.commits = commits;
+                }
+                if let Some(listing) = listing {
+                    w.relist(&listing);
+                }
+                if let Some(trees) = trees {
+                    let main = w.tree.main.clone();
+                    self.set_trees(&main, trees);
+                }
+                if again.any() && let Some(i) = self.spaces.iter().position(|w| *w.root() == root) {
+                    self.scan_for(i, again);
                 }
             }
             Msg::Loaded { path, content } => {
@@ -1390,6 +1486,7 @@ impl App {
         // One whose terminals still run something stays until they end.
         self.spaces.retain(|w| w.tree.main != main || trees.iter().any(|t| t.path == *w.root()) || w.busy_terms() > 0 || w.docs.iter().any(|d| d.edit.dirty()));
         let gone = self.spaces.len() != before;
+        let mut added = Vec::new();
         for t in trees {
             match self.spaces.iter_mut().find(|w| *w.root() == t.path) {
                 Some(w) => w.tree = t,
@@ -1404,10 +1501,13 @@ impl App {
                     if let Some(open) = self.saved.open.get(w.root()) {
                         w.restore(open);
                     }
+                    added.push(w.root().clone());
                     self.spaces.insert(at, w);
                 }
             }
         }
+        // Watched out of sight too, so an agent's work there shows in its count of changes.
+        added.into_iter().for_each(|r| self.watch(r));
         match was.map(|w| self.spaces.iter().position(|s| *s.root() == w)) {
             Some(Some(i)) => self.active = i,
             Some(None) => self.activate(0),
@@ -1418,6 +1518,8 @@ impl App {
         }
     }
 
+    /// Looks again at what changed on disk, and only at that: a change git ignores, out of the
+    /// folders shown, costs nothing; one to a file costs `git status`, not the log and worktrees too.
     fn refresh(&mut self) -> bool {
         let paths = std::mem::take(&mut self.dirty_paths);
         let mut changed = false;
@@ -1427,27 +1529,113 @@ impl App {
             self.apply_settings();
             changed = true;
         }
-        let Some(w) = self.ws_mut() else { return changed };
-        let (root, main) = (w.root().clone(), w.tree.main.clone());
-        let mine: Vec<PathBuf> = paths.into_iter().filter(|p| p.starts_with(&root) || p.starts_with(main.join(".git"))).collect();
-        if mine.is_empty() {
+        if self.spaces.is_empty() {
             return changed;
         }
-        let in_git = mine.iter().any(|p| p.components().any(|c| c.as_os_str() == ".git"));
+        let active = self.active;
+        let mut needs = vec![Need::NONE; self.spaces.len()];
+        // The active worktree's files that changed, and whether its HEAD may have moved.
+        let (mut mine, mut moved) = (Vec::new(), false);
+        for p in paths {
+            let Some((i, rel)) = self.owner(&p) else { continue };
+            let Some(rel) = rel else {
+                // In `.git`: the index changes what is staged; anything else may move HEAD, or
+                // add or take away a worktree, which the repository's one in sight lists.
+                let index = p.file_name().is_some_and(|n| n == "index");
+                needs[i].status = true;
+                if !index && self.spaces[i].tree.main == self.spaces[active].tree.main {
+                    needs[active].history = true;
+                    moved |= i == active;
+                }
+                if i == active {
+                    mine.push(p);
+                }
+                continue;
+            };
+            let w = &self.spaces[i];
+            let shown = w.shows(rel.rsplit_once('/').map_or("", |(dir, _)| dir));
+            if !w.ignored(&rel) {
+                needs[i] |= Need { list: shown, status: true, history: false };
+            } else if shown {
+                needs[i].list = true;
+            } else if i != active || !w.docs.iter().any(|d| d.path == p) {
+                continue;
+            }
+            if i == active {
+                mine.push(p);
+            }
+        }
+        let w = &mut self.spaces[active];
         for s in &mut w.servers {
             let kind = s.kind.clone();
             if let Some(c) = s.client() {
                 let heard: Vec<PathBuf> = mine.iter().filter(|p| kind.watches(p)).cloned().collect();
-                c.files_changed(&heard);
+                if !heard.is_empty() {
+                    c.files_changed(&heard);
+                }
             }
         }
-        let reload: Vec<String> = w.docs.iter().filter(|d| d.content.is_some() && (in_git || mine.contains(&d.path))).map(|d| d.rel.clone()).collect();
+        let reload: Vec<String> = w.docs.iter().filter(|d| d.content.is_some() && (moved || mine.contains(&d.path))).map(|d| d.rel.clone()).collect();
         for rel in reload {
             self.load(rel);
         }
-        self.scan(self.active);
-        self.load_reviews();
+        // Out of sight, only the count of changes shows, and no more often than BACKGROUND.
+        let mut due: Option<f64> = None;
+        for (i, need) in needs.into_iter().enumerate() {
+            if i == active {
+                if need.any() {
+                    self.scan_for(i, need);
+                }
+                if need.status {
+                    self.load_reviews();
+                }
+                continue;
+            }
+            let w = &mut self.spaces[i];
+            w.stale |= need.status;
+            if !w.stale {
+                continue;
+            }
+            if self.clock >= w.quiet {
+                (w.stale, w.quiet) = (false, self.clock + BACKGROUND);
+                self.scan_for(i, Need::STATUS);
+            } else {
+                due = Some(due.map_or(w.quiet, |d: f64| d.min(w.quiet)));
+            }
+        }
+        if let Some(due) = due {
+            self.dirty = Some(self.dirty.map_or(due, |d| d.min(due)));
+        }
         changed
+    }
+
+    /// The worktree a changed path is in, the deepest as one may sit in another, and the path in
+    /// it; no path for one in its git folder.
+    fn owner(&self, p: &Path) -> Option<(usize, Option<String>)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, w) in self.spaces.iter().enumerate() {
+            let git = w.tree.main.join(".git");
+            if let Ok(inside) = p.strip_prefix(&git) {
+                // A linked worktree keeps its own HEAD and index under `worktrees/<name>`, which
+                // git names after the worktree's folder; the rest is the repository's.
+                let named = inside.strip_prefix("worktrees").ok().and_then(|n| n.components().next()).map(|c| c.as_os_str().to_owned());
+                let of = |w: &Workspace| match &named {
+                    Some(n) => w.root().file_name() == Some(n.as_os_str()),
+                    None => *w.root() == w.tree.main,
+                };
+                let mine = |w: &Workspace| w.tree.main == self.spaces[i].tree.main;
+                let at = self.spaces.iter().position(|w| mine(w) && of(w))
+                    .or_else(|| mine(&self.spaces[self.active]).then_some(self.active))?;
+                return Some((at, None));
+            }
+            let depth = w.root().components().count();
+            if p.starts_with(w.root()) && best.is_none_or(|(_, d)| depth > d) {
+                best = Some((i, depth));
+            }
+        }
+        let (i, _) = best?;
+        let rel = p.strip_prefix(self.spaces[i].root()).ok()?.to_str()?;
+        Some((i, Some(rel.to_owned())))
     }
 
     /// Puts the settings file's values to use.
@@ -1458,6 +1646,7 @@ impl App {
         if was.plugins != self.cfg.plugins || was.project_programs != self.cfg.project_programs {
             self.on = plugins::enabled(&self.cfg);
             self.registry = plugins::load(&self.available, &self.on);
+            self.check_tools();
             for w in &mut self.spaces {
                 w.servers.clear();
                 w.docs.iter_mut().for_each(|d| d.diagnostics.clear());
@@ -1540,7 +1729,9 @@ impl App {
             Action::DismissHover => {}
             Action::Save if self.editor_tab == EditorTab::File => self.save_doc(),
             Action::Save => return false,
-            Action::Undo | Action::Redo | Action::EditCopy | Action::EditCut | Action::EditPaste | Action::EditSelectAll => return self.perform_edit(action, tx),
+            Action::Undo | Action::Redo | Action::EditCopy | Action::EditCut | Action::EditPaste | Action::EditSelectAll
+            | Action::ToggleComment | Action::MoveLineUp | Action::MoveLineDown | Action::CopyLineUp | Action::CopyLineDown
+            | Action::AddCaretAbove | Action::AddCaretBelow | Action::SelectNext | Action::SelectAllFound => return self.perform_edit(action, tx),
             Action::OpenProject => self.pick_project(tx),
             Action::ChooseTheme => self.open_themes(tx),
             Action::NextWorktree | Action::PreviousWorktree => {
@@ -1598,6 +1789,8 @@ impl App {
             Action::GoToLine => self.open_palette(":", tx),
             Action::GoToSymbol => self.open_palette("@", tx),
             Action::Find => self.open_find(tx),
+            Action::FindReplace => self.open_replace(tx),
+            Action::NewFile | Action::NewFolder => self.ask_new(action == Action::NewFile, tx),
             Action::FindNext => self.find_step(true),
             Action::FindPrevious => self.find_step(false),
             Action::SearchProject => self.open_search(tx),

@@ -74,8 +74,61 @@ pub struct DiffRow {
     pub added: bool,
 }
 
-fn diff_rows(file: &FileDiff, count: usize, mode: DiffMode) -> Vec<DiffRow> {
+/// Lines longer than this, in bytes, get no word changes, as in reviews.
+const MAX_WORDS_LINE: usize = 1000;
+
+/// The bytes of `old` and of `new` that differ, each from its first changed word to its last, as
+/// reviews mark them; `None` on a side with nothing removed or added. A word is a run of letters
+/// and digits, or of spaces, or any other single character.
+pub fn words(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    if old.len() > MAX_WORDS_LINE || new.len() > MAX_WORDS_LINE {
+        return (None, None);
+    }
+    let (a, b) = (word_spans(old), word_spans(new));
+    let same = |i: usize, j: usize| old[a[i].clone()] == new[b[j].clone()];
+    let mut front = 0;
+    while front < a.len() && front < b.len() && same(front, front) {
+        front += 1;
+    }
+    let mut back = 0;
+    while back < a.len() - front && back < b.len() - front && same(a.len() - 1 - back, b.len() - 1 - back) {
+        back += 1;
+    }
+    // Something only put in, or only taken out, is as well read as starting earlier when it ends
+    // as what comes before it does: `--locked --release` added `--locked `, not `locked --`.
+    let (text, t) = if a.len() == front + back { (new, &b) } else { (old, &a) };
+    if a.len().min(b.len()) == front + back {
+        let blank = |k: usize| text[t[k].clone()].trim().is_empty();
+        while front > 0 && back < t.len() - front && !blank(t.len() - 1 - back) && text[t[front - 1].clone()] == text[t[t.len() - 1 - back].clone()] {
+            front -= 1;
+            back += 1;
+        }
+    }
+    let side = |t: &[Range<usize>]| (front + back < t.len()).then(|| t[front].start..t[t.len() - 1 - back].end);
+    (side(&a), side(&b))
+}
+
+fn word_spans(s: &str) -> Vec<Range<usize>> {
+    let kind = |c: char| if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 };
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut prev = 0;
+    for (i, c) in s.char_indices() {
+        let k = kind(c);
+        match out.last_mut() {
+            Some(last) if k != 0 && k == prev => last.end = i + c.len_utf8(),
+            _ => out.push(i..i + c.len_utf8()),
+        }
+        prev = k;
+    }
+    out
+}
+
+/// Rows, and the words changed on them: the row, whether the new side's, and the bytes.
+type Rows = (Vec<DiffRow>, Vec<(u32, bool, Range<u32>)>);
+
+fn diff_rows(file: &FileDiff, count: usize, mode: DiffMode) -> Rows {
     let mut rows = Vec::new();
+    let mut changed = Vec::new();
     let (mut new, mut old) = (0, 1);
     let context = |new, old| DiffRow { new: Some(new), old: Some(old), removed: None, added: false };
     for (h, hunk) in file.hunks.iter().enumerate() {
@@ -85,9 +138,25 @@ fn diff_rows(file: &FileDiff, count: usize, mode: DiffMode) -> Vec<DiffRow> {
             new += 1;
             old += 1;
         }
+        // Each removed line's words against the added one it pairs with, by line in the hunk.
+        let mut words_of: Vec<(usize, Range<usize>)> = Vec::new();
+        for row in hunk.split_rows() {
+            if let SplitRow::Pair { del, add } = row {
+                let (o, n) = words(&hunk.lines[del].text, &hunk.lines[add].text);
+                words_of.extend(o.map(|r| (del, r)).into_iter().chain(n.map(|r| (add, r))));
+            }
+        }
+        words_of.sort_unstable_by_key(|w| w.0);
         let mut push = |i: usize, paired: Option<usize>| {
             let l = &hunk.lines[i];
             let right = paired.map_or(l, |j| &hunk.lines[j]);
+            let row = rows.len() as u32;
+            for (line, new) in [(i, l.kind == LineKind::Added), (paired.unwrap_or(usize::MAX), true)] {
+                if let Ok(k) = words_of.binary_search_by_key(&line, |w| w.0) {
+                    let r = &words_of[k].1;
+                    changed.push((row, new, r.start as u32..r.end as u32));
+                }
+            }
             rows.push(DiffRow {
                 new: right.new.map(|n| n as usize - 1),
                 old: l.old,
@@ -112,7 +181,7 @@ fn diff_rows(file: &FileDiff, count: usize, mode: DiffMode) -> Vec<DiffRow> {
         rows.push(context(i, old));
         old += 1;
     }
-    rows
+    (rows, changed)
 }
 
 #[derive(Default)]
@@ -159,6 +228,8 @@ pub struct Doc {
     pub show_diff: bool,
     wrap: RefCell<Option<((usize, u64, bool), Rc<WrapRows>)>>,
     pub diff_rows: Vec<DiffRow>,
+    /// The words changed on `diff_rows`, by row: only on lines changed in pairs.
+    diff_words: Vec<(u32, bool, Range<u32>)>,
     /// Markdown shows as it reads.
     pub rendered: bool,
     pub content: Option<Loaded>,
@@ -182,7 +253,7 @@ pub struct Doc {
 impl Doc {
     pub fn new(root: &Path, rel: &str, preview: bool) -> Doc {
         Doc {
-            path: root.join(rel), rel: rel.to_owned(), preview, show_diff: false, diff_rows: Vec::new(), wrap: RefCell::default(), rendered: false, content: None,
+            path: root.join(rel), rel: rel.to_owned(), preview, show_diff: false, diff_rows: Vec::new(), diff_words: Vec::new(), wrap: RefCell::default(), rendered: false, content: None,
             diff: None, diagnostics: Vec::new(), scroll: Rc::default(), restore: false,
             height: Rc::new(Cell::new(480.0)), width: Rc::default(), reveal: None, marked: None, edit: Default::default(), blame: None,
         }
@@ -254,8 +325,14 @@ impl Doc {
         let diff = self.diff.get_or_insert_with(|| DiffState::new(vec![b.diff(&self.rel, &c.text)]));
         diff.set_mode(mode);
         self.wrap.get_mut().take();
-        self.diff_rows = diff_rows(&diff.files()[0], c.lines.len(), mode);
+        (self.diff_rows, self.diff_words) = diff_rows(&diff.files()[0], c.lines.len(), mode);
         true
+    }
+
+    /// The words changed on a diff row, on the old or the new side.
+    pub fn diff_words(&self, row: usize, new: bool) -> Option<Range<usize>> {
+        let from = self.diff_words.partition_point(|w| (w.0 as usize) < row);
+        self.diff_words[from..].iter().take_while(|w| w.0 as usize == row).find(|w| w.1 == new).map(|w| w.2.start as usize..w.2.end as usize)
     }
 
     /// Drops everything a background worktree doesn't need, which isn't what was typed.
@@ -265,6 +342,7 @@ impl Doc {
         }
         self.content = None;
         self.diff_rows = Vec::new();
+        self.diff_words = Vec::new();
         self.wrap.get_mut().take();
         self.diff = None;
         self.blame = None;
@@ -450,6 +528,20 @@ pub fn load(root: &Path, rel: &str, head_path: &str) -> Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_changed_between_lines() {
+        fn at<'a>(old: &'a str, new: &'a str) -> (Option<&'a str>, Option<&'a str>) {
+            let (o, n) = words(old, new);
+            (o.map(|r| &old[r]), n.map(|r| &new[r]))
+        }
+        assert_eq!(at("let total = sum(a);", "let total = sum(a, b);"), (None, Some(", b")));
+        assert_eq!(at("let x = old_name;", "let x = new_name;"), (Some("old_name"), Some("new_name")));
+        assert_eq!(at("café au lait", "café noir"), (Some("au lait"), Some("noir")));
+        assert_eq!(at("same", "same"), (None, None));
+        assert_eq!(at("build --release", "build --locked --release"), (None, Some("--locked ")));
+        assert_eq!(words(&"a".repeat(MAX_WORDS_LINE + 1), "b"), (None, None));
+    }
     use crate::git::tests::{repo, sh};
 
     #[test]

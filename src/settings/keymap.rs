@@ -23,12 +23,13 @@ pub enum Action {
     Settings, OpenProject, ChooseTheme,
     NextWorktree, PreviousWorktree, Worktree(u8),
     ToggleSidebar, ShowFiles, ShowChanges,
-    ToggleDiff, CloseTab, NextTab, PreviousTab, NextEditorTab, PreviousEditorTab, DismissHover,
+    NewFile, NewFolder, ToggleDiff, CloseTab, NextTab, PreviousTab, NextEditorTab, PreviousEditorTab, DismissHover,
     ToggleTerminal, NewTerminal, SplitTerminal,
     Copy, Paste, SelectAll, Clear, KillLine, LineStart, LineEnd, PageUp, PageDown, Top, Bottom, Newline,
     SaveSettings,
     Save, Undo, Redo, EditCopy, EditCut, EditPaste, EditSelectAll,
-    QuickOpen, Commands, GoToLine, GoToSymbol, Find, FindNext, FindPrevious, SearchProject,
+    ToggleComment, MoveLineUp, MoveLineDown, CopyLineUp, CopyLineDown, AddCaretAbove, AddCaretBelow, SelectNext, SelectAllFound,
+    QuickOpen, Commands, GoToLine, GoToSymbol, Find, FindReplace, FindNext, FindPrevious, SearchProject,
     Definition, References, Back, Forward, SplitDiff, CopyPath, ZoomIn, ZoomOut, ZoomReset, Review, ReviewBranch, Preview, ToggleBlame,
 }
 
@@ -87,10 +88,13 @@ pub static ACTIONS: &[Def] = &[
     def(A::Back, "back", "Getting around", "Back", Anywhere, &["ctrl+-"]),
     def(A::Forward, "forward", "Getting around", "Forward", Anywhere, &["ctrl+shift+-"]),
     def(A::Find, "find", "Finding", "Find in the file", Anywhere, &["cmd+f"]),
+    def(A::FindReplace, "find_replace", "Finding", "Find and replace in the file", Anywhere, &["cmd+alt+f"]),
     def(A::FindNext, "find_next", "Finding", "Next match", Anywhere, &["cmd+g"]),
     def(A::FindPrevious, "find_previous", "Finding", "Previous match", Anywhere, &["cmd+shift+g"]),
     def(A::SearchProject, "search_project", "Finding", "Search the project", Anywhere, &["cmd+shift+f"]),
-    def(A::ToggleDiff, "toggle_diff", "Files and tabs", "Show the file or its diff", Anywhere, &["cmd+d"]),
+    def(A::NewFile, "new_file", "Files and tabs", "New file", Anywhere, &["cmd+n"]),
+    def(A::NewFolder, "new_folder", "Files and tabs", "New folder", Anywhere, &[]),
+    def(A::ToggleDiff, "toggle_diff", "Files and tabs", "Show the file or its diff", Anywhere, &[]),
     def(A::Review, "review", "Files and tabs", "Review uncommitted changes", Anywhere, &["cmd+shift+r"]),
     def(A::ReviewBranch, "review_branch", "Files and tabs", "Review the branch", Anywhere, &["cmd+alt+r"]),
     def(A::ToggleBlame, "toggle_blame", "Files and tabs", "Show who wrote each line", Anywhere, &["cmd+shift+b"]),
@@ -128,6 +132,15 @@ pub static ACTIONS: &[Def] = &[
     def(A::EditCut, "cut", "Editing", "Cut, or with nothing selected the line", Editor, &["cmd+x"]),
     def(A::EditPaste, "paste", "Editing", "Paste", Editor, &["cmd+v"]),
     def(A::EditSelectAll, "select_all", "Editing", "Select everything", Editor, &["cmd+a"]),
+    def(A::ToggleComment, "toggle_comment", "Editing", "Comment out the lines, or back", Editor, &["cmd+/"]),
+    def(A::MoveLineUp, "move_line_up", "Editing", "Move the lines up", Editor, &["alt+up"]),
+    def(A::MoveLineDown, "move_line_down", "Editing", "Move the lines down", Editor, &["alt+down"]),
+    def(A::CopyLineUp, "copy_line_up", "Editing", "Copy the lines above", Editor, &["alt+shift+up"]),
+    def(A::CopyLineDown, "copy_line_down", "Editing", "Copy the lines below", Editor, &["alt+shift+down"]),
+    def(A::AddCaretAbove, "add_caret_above", "Editing", "Add a caret on the line above", Editor, &["cmd+alt+up"]),
+    def(A::AddCaretBelow, "add_caret_below", "Editing", "Add a caret on the line below", Editor, &["cmd+alt+down"]),
+    def(A::SelectNext, "select_next", "Editing", "Select the next one like the selection too", Editor, &["cmd+d"]),
+    def(A::SelectAllFound, "select_all_found", "Editing", "Select every one like the selection", Editor, &["cmd+shift+l"]),
     def(A::SaveSettings, "save_settings", "Settings", "Save, in the settings editor", SettingsEditor, &["cmd+s"]),
 ];
 
@@ -308,10 +321,10 @@ mod tests {
 
     #[test]
     fn a_choice_replaces_its_default() {
-        let (k, issues) = resolve(json!({"toggle_sidebar": "cmd+shift+s", "new_terminal": ["cmd+n", "f5"], "toggle_diff": null, "open_project": []}));
+        let (k, issues) = resolve(json!({"toggle_sidebar": "cmd+shift+s", "new_terminal": ["cmd+shift+n", "f5"], "toggle_diff": null, "open_project": []}));
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(keys(&k, "toggle_sidebar"), ["cmd+shift+s"]);
-        assert_eq!(keys(&k, "new_terminal"), ["cmd+n", "f5"]);
+        assert_eq!(keys(&k, "new_terminal"), ["cmd+shift+n", "f5"]);
         assert!(keys(&k, "toggle_diff").is_empty() && keys(&k, "open_project").is_empty());
     }
 

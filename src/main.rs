@@ -5,6 +5,7 @@ mod comments;
 mod config;
 mod doc;
 mod edit;
+mod files;
 #[cfg(test)]
 mod e2e;
 mod fuzzy;

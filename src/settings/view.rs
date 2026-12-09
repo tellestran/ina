@@ -405,7 +405,21 @@ fn option(a: &App, th: &Theme, s: &Settings, o: &Opt) -> El {
     if let Some(e) = wrong {
         what = what.child(text(e.clone()).font(k.ty.small).color(th.warning).wrap().w_full().key(format!("issue:{}", o.id)));
     }
+    // A plugin that is on, and lacks what it can install.
+    let missing = o.id.strip_prefix("plugins.").and_then(|p| a.missing.get_key_value(p));
+    if let Some((_, m)) = missing {
+        what = what.child(text(format!("It can install {}", m.about)).font(k.ty.small).color(k.c.text_muted).wrap().w_full());
+        if let Some(e) = &m.error {
+            what = what.child(text(format!("Installing failed: {e}")).font(k.ty.small).color(th.warning).wrap().w_full().key(format!("install-error:{}", o.id)));
+        }
+    }
     let mut line = row().key(format!("set:{}", o.id)).w_full().min_h(44.0).py(ui::M).gap(ui::M).center_y().child(what);
+    if let Some((&plugin, m)) = missing {
+        line = line.child(match m.installing {
+            true => text("Installing…").font(k.ty.small).color(k.c.text_muted).key(format!("installing:{}", o.id)),
+            false => button(th, format!("install:{}", o.id), "Install", false, move |a, _| a.install(plugin)),
+        });
+    }
     // A switch is its own way back.
     if usable && f.values.contains_key(&o.id) && (o.kind != Kind::Bool || wrong.is_some()) {
         let id = o.id.clone();

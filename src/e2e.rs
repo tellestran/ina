@@ -511,7 +511,7 @@ fn the_whole_app() {
     assert_eq!(ui.rt.state.ws().unwrap().docs.len(), 1);
 
     // Its change shows as a diff, and an edit from elsewhere shows at once.
-    ui.cmd('d');
+    ui.rt.update(|a, tx| { a.perform(Action::ToggleDiff, tx); });
     ui.until("the diff", |a| a.doc().is_some_and(|d| d.diff.is_some()));
     assert!(ui.texts().iter().any(|t| t.contains("two")));
     for split in [false, true] {
@@ -548,7 +548,7 @@ fn the_whole_app() {
         ui.rt.update(|a, _| a.cfg.wrap_column = 0);
         ui.frame();
     }
-    ui.cmd('d');
+    ui.rt.update(|a, tx| { a.perform(Action::ToggleDiff, tx); });
     sh(&d, "echo three >> notes.md; echo new > src/new.ts");
     ui.until("the edit", |a| a.doc().and_then(|d| d.content.as_ref()).is_some_and(|c| c.text.contains("three")));
     ui.until("the new file", |a| a.ws().unwrap().files.contains("src/new.ts"));
@@ -590,6 +590,10 @@ fn the_whole_app() {
     ui.until("the new worktree", |a| a.spaces.len() == 3);
     sh(&d, &format!("git worktree remove --force '{}'", third.display()));
     ui.until("it goes", |a| a.spaces.len() == 2);
+    // Out of sight, an agent's work in the other worktree still counts as a change.
+    std::fs::write(other.join("agent.txt"), "x").unwrap();
+    ui.until("the other's change", |a| a.spaces.iter().any(|w| *w.root() != *a.ws().unwrap().root() && w.changes.files.contains_key("agent.txt")));
+    std::fs::remove_file(other.join("agent.txt")).unwrap();
 
     // The sidebar collapses; an edited theme applies as it is saved.
     ui.cmd('b');
@@ -993,7 +997,7 @@ fn the_whole_app() {
     assert!(file().contains("cmd+e"));
     ui.click("reset-all");
     ui.frame();
-    assert!(file().contains("// toggle_diff: \"cmd+d\"") && ui.rt.state.file.broken.is_none());
+    assert!(file().contains("// toggle_sidebar: \"cmd+b\"") && ui.rt.state.file.broken.is_none());
     assert!(std::fs::read_to_string(cfg.join("config.json5.bak")).unwrap().ends_with("// unsaved"));
     // An edit from outside applies; one made while typing here isn't lost without a word.
     let outside = |key: &str| std::fs::write(&keymap, format!("{{ keymap: {{ toggle_sidebar: '{key}' }} }}")).unwrap();
@@ -1149,8 +1153,42 @@ fn the_whole_app() {
     assert!(!cli("enable fake", "").1.contains("Install?"), "it asks no more once it's there");
     assert_eq!(cli("disable fake", "").0, 0);
     assert!(!crate::plugins::home("fake").exists());
+    // The settings offer it too, under the switch of a plugin that is on.
+    assert_eq!(cli("enable fake --no-install", "").0, 0);
+    ui.rt.update(|a, tx| a.open_settings(tx));
+    ui.until("the offer", |a| a.missing.contains_key("fake"));
+    ui.click("section:plugins");
+    ui.click("install:plugins.fake");
+    ui.until("it installs", |a| !a.missing.contains_key("fake"));
+    assert!(crate::plugins::home("fake").join("tool").exists() && ui.rt.find("install:plugins.fake").is_none());
+    ui.cmd('w');
+    assert_eq!(cli("disable fake", "").0, 0);
     assert!(cli("enable ../x", "").0 == 1 && cli("disable ..", "").0 == 1 && cli("", "").1.contains("ina plugin list"));
     sh(&d, "rm *.fake");
+
+    // A file made and renamed from the palette, then edited with find and replace.
+    ui.rt.update(|a, tx| a.open_naming(crate::palette::Naming::File, "made/", tx));
+    ui.frame();
+    ui.rt.paste("new.txt");
+    ui.key(Key::Enter, Mods::default());
+    ui.until("the new file opens", |a| rel(a) == Some("made/new.txt"));
+    ui.rt.update(|a, tx| a.open_naming(crate::palette::Naming::Rename("made".into()), "made", tx));
+    ui.frame();
+    ui.rt.paste("kept");
+    ui.key(Key::Enter, Mods::default());
+    ui.until("it moves, open", |a| rel(a) == Some("kept/new.txt") && d.join("kept/new.txt").is_file());
+    ui.rt.update(|a, tx| a.paste_code("one two one", tx));
+    ui.rt.update(|a, tx| a.open_replace(tx));
+    ui.frame();
+    ui.rt.paste("one");
+    ui.frame();
+    ui.click("replace-input");
+    ui.rt.paste("1");
+    ui.click("replace-one");
+    ui.click("replace-all");
+    assert_eq!(&*ui.rt.state.doc().unwrap().content.as_ref().unwrap().text, "1 two 1");
+    ui.rt.update(|a, tx| a.close_find(tx));
+    sh(&d, "rm -r kept");
 
     if server.is_some() {
         assert_eq!(cli("enable typescript --no-install", "").0, 0);

@@ -2,7 +2,7 @@
 
 Enable Go or TypeScript in **Settings → Plugins**. With the appropriate server enabled, use **F12** for a definition and **⇧F12** for references.
 
-Go uses `gopls`. TypeScript can use a project’s TypeScript 7+ installation. To prevent plugins from running programs from a repository, set `plugins.project_programs` to `false` in `~/.config/ina/config.json5`.
+Go uses `gopls`. TypeScript uses a project’s TypeScript 7+ installation. For a project on an older TypeScript, or none, it offers to install its own TypeScript 7 under the switch, or with `ina plugin enable typescript`. To prevent plugins from running programs from a repository, set `plugins.project_programs` to `false` in `~/.config/ina/config.json5`.
 
 ## Adding a plugin
 

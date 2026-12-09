@@ -29,12 +29,47 @@ const COLOUR_IN_PLACE: usize = 64 << 10;
 /// Files to here are coloured at each key press, on another thread.
 const COLOUR_AT_ONCE: usize = 1 << 20;
 
-struct Change {
+/// Edits with more carets than this are kept as one stretch: each piece would move the rest of the text.
+const PIECES: usize = 32;
+/// The most carets: each is drawn and edited at.
+pub const MAX_CARETS: usize = 10_000;
+
+/// A stretch of the text replaced; `at` is where it starts in the text before.
+struct Piece {
     at: usize,
     old: String,
     new: String,
-    /// The anchor and head before it.
-    before: (usize, usize),
+}
+
+/// One undo step: its pieces in order and apart.
+struct Change {
+    pieces: Vec<Piece>,
+    /// The anchor and head before it, and the other carets.
+    before: (usize, usize, Vec<Caret>),
+}
+
+impl Change {
+    fn size(&self) -> usize {
+        self.pieces.iter().map(|p| p.old.len() + p.new.len()).sum()
+    }
+}
+
+/// A caret other than the main one, with what it selects.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Caret {
+    pub anchor: usize,
+    pub head: usize,
+    goal: Option<usize>,
+}
+
+impl Caret {
+    pub fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    fn at(at: usize) -> Caret {
+        Caret { anchor: at, head: at, goal: None }
+    }
 }
 
 /// Places are bytes in the file's text.
@@ -44,6 +79,10 @@ pub struct Edit {
     pub head: usize,
     /// The column that going up and down keeps to.
     goal: Option<usize>,
+    /// The other carets, in order and apart from each other and this one. Empty with one caret.
+    pub more: Vec<Caret>,
+    /// While each caret is being edited at: what each asked to change, and whether it was typed.
+    batch: Option<Vec<(Range<usize>, String, bool)>>,
     undo: Vec<Change>,
     redo: Vec<Change>,
     /// What the disk has, while that isn't the text.
@@ -80,9 +119,110 @@ impl Edit {
         self.disk.is_some()
     }
 
-    fn put(&mut self, anchor: usize, head: usize) {
+    /// One caret, here: the others go.
+    pub fn put(&mut self, anchor: usize, head: usize) {
         (self.anchor, self.head, self.goal, self.broken) = (anchor, head, None, true);
+        self.more.clear();
     }
+
+    /// The carets on part of `start..=end`, the main one marked.
+    pub fn within(&self, start: usize, end: usize) -> impl Iterator<Item = (Caret, bool)> + '_ {
+        let from = self.more.partition_point(|c| c.range().end < start);
+        let more = self.more[from..].iter().take_while(move |c| c.range().start <= end).map(|c| (*c, false));
+        std::iter::once((self.main(), true)).filter(move |(c, _)| c.range().start <= end && c.range().end >= start).chain(more)
+    }
+
+    /// Another caret, which becomes the main one.
+    fn add(&mut self, anchor: usize, head: usize) {
+        let (mut all, _) = self.carets();
+        if all.len() >= MAX_CARETS {
+            return;
+        }
+        all.push(Caret { anchor, head, goal: None });
+        let main = all.len() - 1;
+        self.set_carets(all, main);
+        self.broken = true;
+    }
+
+    fn main(&self) -> Caret {
+        Caret { anchor: self.anchor, head: self.head, goal: self.goal }
+    }
+
+    /// Every caret in order, and which is the main one.
+    pub fn carets(&self) -> (Vec<Caret>, usize) {
+        let main = self.main();
+        let at = self.more.partition_point(|c| c.range().start < main.range().start);
+        let mut all = Vec::with_capacity(self.more.len() + 1);
+        all.extend_from_slice(&self.more[..at]);
+        all.push(main);
+        all.extend_from_slice(&self.more[at..]);
+        (all, at)
+    }
+
+    /// Puts carets back, those that overlap or meet made one.
+    fn set_carets(&mut self, all: Vec<Caret>, main: usize) {
+        let mut tagged: Vec<(Caret, bool)> = all.into_iter().enumerate().map(|(i, c)| (c, i == main)).collect();
+        tagged.sort_by_key(|(c, _)| (c.range().start, c.range().end));
+        let mut out: Vec<(Caret, bool)> = Vec::with_capacity(tagged.len());
+        for (c, m) in tagged {
+            match out.last_mut() {
+                Some((p, pm)) if c.range().start <= p.range().end && (c.range().start < p.range().end || c.range().is_empty() || p.range().is_empty()) => {
+                    let r = p.range().start..p.range().end.max(c.range().end);
+                    let back = if m { c.head < c.anchor } else { p.head < p.anchor };
+                    *p = if back { Caret { anchor: r.end, head: r.start, goal: None } } else { Caret { anchor: r.start, head: r.end, goal: if m { c.goal } else { p.goal } } };
+                    *pm |= m;
+                }
+                _ => out.push((c, m)),
+            }
+        }
+        out.truncate(MAX_CARETS);
+        let at = out.iter().position(|c| c.1).unwrap_or(out.len() - 1);
+        let main = out.remove(at).0;
+        (self.anchor, self.head, self.goal) = (main.anchor, main.head, main.goal);
+        self.more = out.into_iter().map(|c| c.0).collect();
+    }
+}
+
+/// How far `pieces`, in order and apart, move what is after each: a search, not a walk, for many carets.
+struct Shifts<'a> {
+    pieces: &'a [(Range<usize>, String)],
+    /// How far all those before each move the text.
+    before: Vec<isize>,
+}
+
+impl<'a> Shifts<'a> {
+    fn new(pieces: &'a [(Range<usize>, String)]) -> Shifts<'a> {
+        let mut by = 0;
+        let before = pieces.iter().map(|(r, new)| {
+            let was = by;
+            by += new.len() as isize - r.len() as isize;
+            was
+        }).collect();
+        Shifts { pieces, before }
+    }
+
+    /// Where `at` goes: into a replaced range, to its start.
+    fn at(&self, at: usize) -> usize {
+        // Those that end by `at` are wholly before it.
+        let n = self.pieces.partition_point(|p| p.0.end <= at);
+        let by = match n.checked_sub(1) {
+            Some(i) => self.before[i] + self.pieces[i].1.len() as isize - self.pieces[i].0.len() as isize,
+            None => 0,
+        };
+        match self.pieces.get(n) {
+            Some((r, _)) if r.start < at => (r.start as isize + by) as usize,
+            _ => (at as isize + by) as usize,
+        }
+    }
+}
+
+
+/// Pieces in order, without any that overlap one before.
+fn apart(mut pieces: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+    pieces.retain(|p| !(p.0.is_empty() && p.1.is_empty()));
+    pieces.sort_by_key(|p| p.0.start);
+    pieces.dedup_by(|b, a| b.0.start < a.0.end);
+    pieces
 }
 
 impl Loaded {
@@ -189,24 +329,123 @@ impl Doc {
         if range.is_empty() && new.is_empty() || !self.content.as_ref().is_some_and(Loaded::editable) {
             return;
         }
-        let before = (self.edit.anchor, self.edit.head);
-        let at = range.start;
-        let old = self.apply(range, new);
+        // Each caret's is taken in turn, and all made at once.
+        if let Some(b) = &mut self.edit.batch {
+            b.push((range, new.to_owned(), typed));
+            return self.edit.put(anchor, head);
+        }
+        if self.commit(vec![(range, new.to_owned())], typed) {
+            self.edit.put(anchor, head);
+            self.edit.broken = !typed;
+        }
+    }
+
+    /// Makes `pieces`, in order and apart, one step. The carets are the caller's to place.
+    fn commit(&mut self, pieces: Vec<(Range<usize>, String)>, typed: bool) -> bool {
+        let pieces = apart(pieces);
+        let Some(c) = self.content.as_ref().filter(|c| c.editable() && !pieces.is_empty()) else { return false };
+        // Many become one stretch: each would move all the text after it.
+        let pieces = if pieces.len() > PIECES {
+            let span = pieces[0].0.start..pieces[pieces.len() - 1].0.end;
+            let mut new = String::with_capacity(span.len());
+            let mut from = span.start;
+            for (r, s) in &pieces {
+                new.push_str(&c.text[from..r.start]);
+                new.push_str(s);
+                from = r.end;
+            }
+            vec![(span, new)]
+        } else {
+            pieces
+        };
+        let before = (self.edit.anchor, self.edit.head, self.edit.more.clone());
+        let mut made: Vec<Piece> = pieces.into_iter().rev().map(|(r, new)| {
+            let at = r.start;
+            let old = self.apply(r, &new);
+            Piece { at, old, new }
+        }).collect();
+        made.reverse();
         let e = &mut self.edit;
         e.redo.clear();
-        let joins = typed && !e.broken && old.is_empty() && e.undo.last().is_some_and(|c| c.old.is_empty() && c.at + c.new.len() == at);
+        // Typing at each caret again goes on from where each piece ends.
+        let joins = typed && !e.broken && made.iter().all(|p| p.old.is_empty()) && e.undo.last().is_some_and(|c| {
+            let mut by = 0;
+            c.pieces.len() == made.len() && c.pieces.iter().zip(&made).all(|(p, n)| {
+                by += p.new.len();
+                p.old.is_empty() && p.at + by == n.at
+            })
+        });
         match e.undo.last_mut().filter(|_| joins) {
-            Some(c) => c.new.push_str(new),
-            None => e.undo.push(Change { at, old, new: new.to_owned(), before }),
+            Some(c) => c.pieces.iter_mut().zip(made).for_each(|(p, n)| p.new.push_str(&n.new)),
+            None => e.undo.push(Change { pieces: made, before }),
         }
-        let mut size: usize = e.undo.iter().map(|c| c.old.len() + c.new.len()).sum();
+        let mut size: usize = e.undo.iter().map(Change::size).sum();
         while e.undo.len() > 1 && (e.undo.len() > MAX_UNDO || size > MAX_UNDO_BYTES) {
-            let gone = e.undo.remove(0);
-            size -= gone.old.len() + gone.new.len();
+            size -= e.undo.remove(0).size();
         }
-        e.put(anchor, head);
         e.broken = !typed;
         self.settle();
+        true
+    }
+
+    /// Does `f` at each caret, as one change, and keeps where each ends up. True if any took it.
+    fn each(&mut self, mut f: impl FnMut(&mut Doc) -> bool) -> bool {
+        if self.edit.more.is_empty() {
+            return f(self);
+        }
+        let (all, main) = self.edit.carets();
+        // What closes a bracket is told by its place, which every caret would move.
+        self.edit.closers.clear();
+        self.edit.batch = Some(Vec::new());
+        let broken = self.edit.broken;
+        let mut took = false;
+        let mut out = Vec::with_capacity(all.len());
+        for c in &all {
+            (self.edit.anchor, self.edit.head, self.edit.goal) = (c.anchor, c.head, c.goal);
+            let n = self.edit.batch.as_ref().map_or(0, Vec::len);
+            took |= f(self);
+            let piece = self.edit.batch.as_ref().filter(|b| b.len() > n).map(|b| b.len() - 1);
+            out.push((self.edit.main(), piece));
+        }
+        let batch = self.edit.batch.take().unwrap_or_default();
+        if !took {
+            self.edit.set_carets(all, main);
+            return false;
+        }
+        let typed = batch.iter().all(|p| p.2);
+        // In order, without any that overlap one before, and which each caret's became.
+        let mut order: Vec<usize> = (0..batch.len()).filter(|&i| !(batch[i].0.is_empty() && batch[i].1.is_empty())).collect();
+        order.sort_by_key(|&i| batch[i].0.start);
+        let mut slot = vec![None; batch.len()];
+        let mut pieces: Vec<(Range<usize>, String)> = Vec::with_capacity(order.len());
+        let mut batch: Vec<Option<(Range<usize>, String, bool)>> = batch.into_iter().map(Some).collect();
+        for i in order {
+            let Some((r, new, _)) = batch[i].take() else { continue };
+            if pieces.last().is_none_or(|p| r.start >= p.0.end) {
+                slot[i] = Some(pieces.len());
+                pieces.push((r, new));
+            }
+        }
+        let shifts = Shifts::new(&pieces);
+        // A caret that changed the text is where its change left it, moved by those before; the others are moved by all.
+        let carets: Vec<Caret> = out.iter().zip(&all).map(|((c, piece), was)| match (piece.and_then(|i| slot[i]), piece) {
+            (Some(k), _) => {
+                let to = |at: usize| (at as isize + shifts.before[k]) as usize;
+                Caret { anchor: to(c.anchor), head: to(c.head), goal: c.goal }
+            }
+            // Its change met another caret's, which was made instead.
+            (None, Some(_)) => Caret { anchor: shifts.at(was.anchor), head: shifts.at(was.head), goal: None },
+            (None, None) => Caret { anchor: shifts.at(c.anchor), head: shifts.at(c.head), goal: c.goal },
+        }).collect();
+        // Undo puts back the carets there were, and typing goes on in the same step.
+        self.edit.set_carets(all, main);
+        self.edit.broken = broken;
+        let changed = self.commit(pieces, typed);
+        self.edit.set_carets(carets, main);
+        if !changed {
+            self.edit.broken = true;
+        }
+        true
     }
 
     /// Text that is the disk's again has nothing to save, however it came to be.
@@ -235,14 +474,25 @@ impl Doc {
     fn undo(&mut self, forward: bool) -> bool {
         let from = if forward { &mut self.edit.redo } else { &mut self.edit.undo };
         let Some(c) = from.pop() else { return false };
-        let (out, back) = if forward { (c.old.len(), c.new.clone()) } else { (c.new.len(), c.old.clone()) };
-        self.apply(c.at..c.at + out, &back);
+        // Where each piece is in the text after the change.
+        let mut by = 0isize;
+        let after: Vec<usize> = c.pieces.iter().map(|p| {
+            let at = (p.at as isize + by) as usize;
+            by += p.new.len() as isize - p.old.len() as isize;
+            at
+        }).collect();
+        for (p, &at) in c.pieces.iter().zip(&after).rev() {
+            if forward { self.apply(p.at..p.at + p.old.len(), &p.new) } else { self.apply(at..at + p.new.len(), &p.old) };
+        }
         if forward {
-            let end = c.at + c.new.len();
-            self.edit.put(end, end);
+            let ends: Vec<Caret> = c.pieces.iter().zip(&after).map(|(p, at)| Caret::at(at + p.new.len())).collect();
+            let main = ends.len() - 1;
+            self.edit.put(0, 0);
+            self.edit.set_carets(ends, main);
             self.edit.undo.push(c);
         } else {
             self.edit.put(c.before.0, c.before.1);
+            self.edit.more.clone_from(&c.before.2);
             self.edit.redo.push(c);
         }
         self.settle();
@@ -462,6 +712,64 @@ impl Doc {
         Some((r.clone(), c.text[r].to_owned()))
     }
 
+    /// What copying takes: with more than one caret, what each selects on a line of its own, or with
+    /// nothing selected their lines.
+    fn copied(&self) -> Option<String> {
+        if self.edit.more.is_empty() {
+            return self.to_copy().map(|c| c.1);
+        }
+        let c = self.content.as_ref()?;
+        let (all, _) = self.edit.carets();
+        if all.iter().any(|k| !k.range().is_empty()) {
+            return Some(all.iter().filter(|k| !k.range().is_empty()).map(|k| &c.text[k.range()]).collect::<Vec<_>>().join("\n"));
+        }
+        let mut lines: Vec<usize> = all.iter().map(|k| c.place(k.head).0).collect();
+        lines.dedup();
+        Some(lines.into_iter().map(|i| &c.text[c.lines.at(i).start..c.lines.get(i + 1).map_or(c.text.len(), |l| l.start)]).collect())
+    }
+
+    /// Replaces `range` with `with`, the caret after it.
+    pub fn replace_range(&mut self, range: Range<usize>, with: &str) {
+        let end = range.start + with.len();
+        self.change(range, with, end, end, false);
+    }
+
+    /// Replaces every match for `query`, as Find matches, in one go; how many.
+    pub fn replace_all(&mut self, query: &str, with: &str) -> usize {
+        let Some(c) = self.content.as_ref().filter(|_| !query.is_empty()) else { return 0 };
+        let exact = crate::search::exact(query);
+        let (head, anchor) = (self.edit.head, self.edit.anchor);
+        let (mut out, mut from, mut first, mut n) = (String::new(), 0, None, 0);
+        // How far the carets move, by the matches before them.
+        let (mut by_head, mut by_anchor) = (0isize, 0isize);
+        // One inside a match goes to the end of what replaces it.
+        let (mut in_head, mut in_anchor) = (None, None);
+        for l in c.lines.from(0) {
+            let line = &c.text[l.clone()];
+            let mut at = 0;
+            while let Some((s, e)) = crate::search::next(line, query, exact, at) {
+                let (s, e) = (l.start + s, l.start + e);
+                first.get_or_insert(s);
+                out.push_str(&c.text[from.max(first.unwrap_or(0))..s]);
+                out.push_str(with);
+                let grow = with.len() as isize - (e - s) as isize;
+                let end = (s as isize + by_head) as usize + with.len();
+                if e <= head { by_head += grow; } else if s < head { in_head.get_or_insert(end); }
+                let end = (s as isize + by_anchor) as usize + with.len();
+                if e <= anchor { by_anchor += grow; } else if s < anchor { in_anchor.get_or_insert(end); }
+                (from, at, n) = (e, e - l.start, n + 1);
+                if e == s { break; }
+            }
+        }
+        let Some(first) = first else { return 0 };
+        let h = in_head.unwrap_or((head as isize + by_head) as usize);
+        let a = in_anchor.unwrap_or((anchor as isize + by_anchor) as usize);
+        if self.commit(vec![(first..from, out)], false) {
+            self.edit.put(a, h);
+        }
+        n
+    }
+
     /// The word or line around a place.
     fn around(&self, at: usize, clicks: u32) -> Range<usize> {
         let Some(c) = &self.content else { return at..at };
@@ -475,6 +783,233 @@ impl Doc {
         let a = line[..byte].trim_end_matches(part).len();
         let b = line.len() - line[byte..].trim_start_matches(part).len();
         if a < b { l.start + a..l.start + b } else { at..self.step(at, true, false).min(l.end) }
+    }
+
+    /// Takes a key at every caret. Escape first leaves only the main one.
+    fn keys(&mut self, ev: &KeyEvent, page: usize, close: bool, limit: usize) -> bool {
+        if ev.key == Key::Escape && !self.edit.more.is_empty() {
+            self.edit.more.clear();
+            return true;
+        }
+        let close = close && self.edit.more.is_empty();
+        self.each(|d| d.key(ev, page, close, limit).is_some())
+    }
+
+    /// Pastes `s`: with a line of it for each caret, one at each.
+    fn paste(&mut self, s: &str) {
+        let n = self.edit.more.len() + 1;
+        let lines: Vec<&str> = s.trim_end_matches(['\r', '\n']).lines().collect();
+        let mut at = 0;
+        self.each(|d| {
+            let one = if n > 1 && lines.len() == n { lines[at] } else { s };
+            at += 1;
+            d.insert(one, false);
+            true
+        });
+    }
+
+    /// The lines the carets are on, as runs: those that share a line, or with `touching` are next to each other, made one.
+    fn blocks(&self, touching: bool) -> Vec<(usize, usize)> {
+        let Some(c) = &self.content else { return Vec::new() };
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for k in self.edit.carets().0 {
+            let r = k.range();
+            let (first, mut last) = (c.place(r.start).0, c.place(r.end).0);
+            if last > first && c.lines.at(last).start == r.end {
+                last -= 1;
+            }
+            match out.last_mut() {
+                Some(b) if first <= b.1 + usize::from(touching) => b.1 = b.1.max(last),
+                _ => out.push((first, last)),
+            }
+        }
+        out
+    }
+
+    /// Makes `pieces` and moves every caret along with them.
+    fn change_all(&mut self, pieces: Vec<(Range<usize>, String)>) {
+        let pieces = apart(pieces);
+        let (all, main) = self.edit.carets();
+        let shifts = Shifts::new(&pieces);
+        let carets = all.iter().map(|k| Caret { anchor: shifts.at(k.anchor), head: shifts.at(k.head), goal: None }).collect();
+        if self.commit(pieces, false) {
+            self.edit.set_carets(carets, main);
+        }
+    }
+
+    /// Comments out the carets' lines, or puts them back if they all are.
+    fn toggle_comment(&mut self) {
+        let (Some(c), Some(how)) = (&self.content, comment(&self.rel)) else { return };
+        let blocks = self.blocks(false);
+        let lines = || blocks.iter().flat_map(|&(a, b)| a..=b);
+        let body = |i: usize| c.line(i).trim_start_matches([' ', '\t']);
+        let mut pieces = Vec::new();
+        match how {
+            Comment::Line(token) => {
+                let mut chosen: Vec<usize> = lines().filter(|&i| !body(i).is_empty()).collect();
+                if chosen.is_empty() {
+                    chosen = lines().collect();
+                }
+                if chosen.iter().all(|&i| body(i).starts_with(token)) {
+                    for &i in &chosen {
+                        let at = c.lines.at(i).start + c.line(i).len() - body(i).len();
+                        let n = token.len() + usize::from(body(i)[token.len()..].starts_with(' '));
+                        pieces.push((at..at + n, String::new()));
+                    }
+                } else {
+                    let indent = chosen.iter().map(|&i| c.line(i).len() - body(i).len()).min().unwrap_or(0);
+                    for &i in &chosen {
+                        let at = c.lines.at(i).start + indent;
+                        pieces.push((at..at, format!("{token} ")));
+                    }
+                }
+            }
+            Comment::Block(open, close) => {
+                for &(a, b) in &blocks {
+                    let whole = c.lines.at(a).start..c.lines.at(b).end;
+                    let text = &c.text[whole.clone()];
+                    let inner = text.trim();
+                    if inner.is_empty() {
+                        continue;
+                    }
+                    let start = whole.start + text.len() - text.trim_start().len();
+                    let end = whole.start + text.trim_end().len();
+                    if inner.len() >= open.len() + close.len() && inner.starts_with(open) && inner.ends_with(close) {
+                        let o = open.len() + usize::from(inner[open.len()..].starts_with(' '));
+                        let e = close.len() + usize::from(inner[..inner.len() - close.len()].ends_with(' '));
+                        pieces.push((start..start + o, String::new()));
+                        pieces.push((end - e..end, String::new()));
+                    } else {
+                        pieces.push((start..start, format!("{open} ")));
+                        pieces.push((end..end, format!(" {close}")));
+                    }
+                }
+            }
+        }
+        self.change_all(pieces);
+    }
+
+    /// Moves the carets' lines past the line above or below, if every run of them can.
+    fn move_lines(&mut self, down: bool) {
+        let Some(c) = &self.content else { return };
+        let blocks = self.blocks(true);
+        let n = c.lines.len();
+        if blocks.iter().any(|&(a, b)| if down { b + 1 >= n } else { a == 0 }) {
+            return;
+        }
+        let mut pieces = Vec::with_capacity(blocks.len());
+        // How far the carets in each run go.
+        let mut by = Vec::with_capacity(blocks.len());
+        for &(a, b) in &blocks {
+            let block = c.lines.at(a).start..c.lines.at(b).end;
+            let (other, gap) = if down {
+                (c.lines.at(b + 1), c.lines.at(b).end..c.lines.at(b + 1).start)
+            } else {
+                (c.lines.at(a - 1), c.lines.at(a - 1).end..c.lines.at(a).start)
+            };
+            let (o, g, t) = (&c.text[other.clone()], &c.text[gap], &c.text[block.clone()]);
+            if down {
+                pieces.push((block.start..other.end, format!("{o}{g}{t}")));
+                by.push((block.clone(), (o.len() + g.len()) as isize));
+            } else {
+                pieces.push((other.start..block.end, format!("{t}{g}{o}")));
+                by.push((block.clone(), -((o.len() + g.len()) as isize)));
+            }
+        }
+        let (all, main) = self.edit.carets();
+        let to = |at: usize| by.iter().find(|(r, _)| r.contains(&at) || r.end == at).map_or(at, |(_, d)| (at as isize + d) as usize);
+        let carets = all.iter().map(|k| Caret { anchor: to(k.anchor), head: to(k.head), goal: k.goal }).collect();
+        if self.commit(pieces, false) {
+            self.edit.set_carets(carets, main);
+        }
+    }
+
+    /// Copies the carets' lines above or below themselves; the carets go with the copy below.
+    fn duplicate_lines(&mut self, down: bool) {
+        let Some(c) = &self.content else { return };
+        let eol = self.eol();
+        let mut pieces = Vec::new();
+        let mut runs = Vec::new();
+        let mut total = 0isize;
+        for (a, b) in self.blocks(false) {
+            let block = c.lines.at(a).start..c.lines.at(b).end;
+            let copy = format!("{eol}{}", &c.text[block.clone()]);
+            let grow = copy.len() as isize;
+            runs.push((block.clone(), total, if down { grow } else { 0 }));
+            total += grow;
+            pieces.push((block.end..block.end, copy));
+        }
+        let (all, main) = self.edit.carets();
+        let to = |at: usize| {
+            let (before, own) = runs.iter().find(|(r, ..)| r.contains(&at) || r.end == at).map_or((0, 0), |r| (r.1, r.2));
+            (at as isize + before + own) as usize
+        };
+        let carets = all.iter().map(|k| Caret { anchor: to(k.anchor), head: to(k.head), goal: k.goal }).collect();
+        if self.commit(pieces, false) {
+            self.edit.set_carets(carets, main);
+        }
+    }
+
+    /// A caret on the line above or below the main one, which becomes the main one.
+    fn add_caret(&mut self, down: bool, limit: usize) {
+        let Some(c) = &self.content else { return };
+        let line = c.place(self.edit.head).0;
+        let at = self.vertical(if down { 1 } else { -1 }, limit);
+        let Some(c) = &self.content else { return };
+        if c.place(at).0 == line || self.edit.more.len() + 1 >= MAX_CARETS {
+            return;
+        }
+        let (mut all, _) = self.edit.carets();
+        all.push(Caret { anchor: at, head: at, goal: self.edit.goal });
+        let main = all.len() - 1;
+        self.edit.set_carets(all, main);
+    }
+
+    /// What to look for again: the main selection, or the word at the caret, which then is selected.
+    fn needle(&mut self) -> Option<String> {
+        let r = self.edit.range();
+        if r.is_empty() {
+            let w = self.around(self.edit.head, 2);
+            let c = self.content.as_ref()?;
+            if !c.text[w.clone()].chars().any(|ch| ch.is_alphanumeric() || ch == '_') {
+                return None;
+            }
+            (self.edit.anchor, self.edit.head) = (w.start, w.end);
+            return None;
+        }
+        Some(self.content.as_ref()?.text[r].to_owned())
+    }
+
+    /// Selects the next place with what is selected too, after the main selection and round.
+    fn select_next(&mut self) {
+        let Some(needle) = self.needle() else { return };
+        let Some(c) = &self.content else { return };
+        let (all, _) = self.edit.carets();
+        let from = self.edit.range().end;
+        let taken = |at: usize| all.iter().any(|k| k.range().start == at);
+        let found = c.text[from..].match_indices(&needle).map(|(i, _)| from + i)
+            .chain(c.text[..from].match_indices(&needle).map(|(i, _)| i))
+            .find(|&i| !taken(i));
+        let (Some(at), true) = (found, all.len() < MAX_CARETS) else { return };
+        let mut all = all;
+        all.push(Caret { anchor: at, head: at + needle.len(), goal: None });
+        let main = all.len() - 1;
+        self.edit.set_carets(all, main);
+    }
+
+    /// Selects every place with what is selected.
+    fn select_all_found(&mut self) {
+        if self.edit.range().is_empty() {
+            self.needle();
+        }
+        let Some(c) = self.content.as_ref().filter(|_| !self.edit.range().is_empty()) else { return };
+        let needle = c.text[self.edit.range()].to_owned();
+        let main_at = self.edit.range().start;
+        let all: Vec<Caret> = c.text.match_indices(&needle).take(MAX_CARETS).map(|(i, _)| Caret { anchor: i, head: i + needle.len(), goal: None }).collect();
+        let main = all.iter().position(|k| k.anchor == main_at).unwrap_or(0);
+        if !all.is_empty() {
+            self.edit.set_carets(all, main);
+        }
     }
 
     /// Takes a key; None when it isn't one for text, else whether the caret should come in sight.
@@ -549,6 +1084,34 @@ impl Doc {
     }
 }
 
+/// How a language comments out a line, or a stretch where it has no such thing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Comment {
+    Line(&'static str),
+    Block(&'static str, &'static str),
+}
+
+fn comment(rel: &str) -> Option<Comment> {
+    use Comment::{Block, Line};
+    Some(match rune_kit::syntax::lang_for_path(rel)? {
+        "angular-ts" | "c" | "cpp" | "csharp" | "dart" | "fsharp" | "gdshader" | "gleam" | "glsl" | "go" | "groovy" | "hlsl" | "java" | "javascript"
+        | "json5" | "jsonc" | "jsx" | "kotlin" | "kts" | "less" | "objective-cpp" | "pascal" | "php" | "protobuf" | "rust" | "sass" | "scala"
+        | "scss" | "solidity" | "swift" | "tsx" | "typescript" | "wgsl" | "zig" => Line("//"),
+        "cmake" | "dockerfile" | "elixir" | "gdscript" | "git-commit" | "git-rebase" | "graphql" | "hcl" | "julia" | "makefile" | "nim" | "nix"
+        | "perl" | "powershell" | "python" | "r" | "ruby" | "tf" | "tfvars" | "toml" | "yaml" | "yml" | "zsh" => Line("#"),
+        "elm" | "haskell" | "lua" | "sql" => Line("--"),
+        "asm" | "clojure" | "emacs-lisp" | "gdresource" | "lisp" | "scheme" => Line(";"),
+        "erlang" | "matlab" | "tex" => Line("%"),
+        "f03" | "f08" | "f77" | "fortran-fixed-form" | "fortran-free-form" => Line("!"),
+        "cmd" => Line("REM"),
+        "wasm" => Line(";;"),
+        "css" => Block("/*", "*/"),
+        "ocaml" => Block("(*", "*)"),
+        "angular-html" | "astro" | "html" | "markdown" | "mdx" | "svelte" | "vue" | "xml" => Block("<!--", "-->"),
+        _ => return None,
+    })
+}
+
 fn closing(b: u8) -> Option<char> {
     match b {
         b'(' => Some(')'),
@@ -590,6 +1153,11 @@ impl App {
 
     pub fn in_code(&self, tx: &Tx) -> bool {
         self.shown_code().is_some_and(|d| tx.focused() == Some(&*key_of(d)))
+    }
+
+    /// The same, from elsewhere.
+    pub fn edit_doc(&mut self, tx: &mut Tx, f: impl FnOnce(&mut Doc)) {
+        self.edit(tx, f);
     }
 
     /// Does `f` to the file on screen, then whatever a change or a moved caret asks for.
@@ -666,7 +1234,7 @@ impl App {
         let page = self.doc().map_or(20, |d| ((d.height.get() / self.line_height()) as usize).saturating_sub(2).max(1));
         let (mut took, close) = (false, self.cfg.auto_close_brackets);
         let limit = self.cfg.wrap_column;
-        self.edit(tx, |d| took = d.key(ev, page, close, limit).is_some());
+        self.edit(tx, |d| took = d.keys(ev, page, close, limit));
         took
     }
 
@@ -715,7 +1283,8 @@ impl App {
             }
             return;
         }
-        let (shift, clicks) = (tx.mods().shift, g.clicks);
+        // ⌥ adds a caret, and a drag from it a selection.
+        let (shift, clicks, alt) = (tx.mods().shift, g.clicks, tx.mods().alt);
         match g.phase {
             Phase::Down => {
                 tx.focus(key, false);
@@ -723,6 +1292,10 @@ impl App {
                 self.edit(tx, |d| {
                     d.edit.preedit.clear();
                     let r = if clicks > 1 { d.around(at, clicks) } else { at..at };
+                    if alt && !shift {
+                        d.edit.origin = r.clone();
+                        return d.edit.add(r.start, r.end);
+                    }
                     let anchor = if shift && clicks < 2 { d.edit.anchor } else { r.start };
                     d.edit.put(anchor, r.end);
                     d.edit.origin = if shift { anchor..anchor } else { r };
@@ -731,7 +1304,14 @@ impl App {
             Phase::Move if g.dx.hypot(g.dy) > 3.0 => self.edit(tx, |d| {
                 let r = if clicks > 1 { d.around(at, clicks) } else { at..at };
                 let o = d.edit.origin.clone();
-                if r.start < o.start { d.edit.put(o.end, r.start) } else { d.edit.put(o.start, r.end.max(o.end)) }
+                let (anchor, head) = if r.start < o.start { (o.end, r.start) } else { (o.start, r.end.max(o.end)) };
+                if alt && !d.edit.more.is_empty() {
+                    let (mut all, main) = d.edit.carets();
+                    all[main] = Caret { anchor, head, goal: None };
+                    d.edit.set_carets(all, main);
+                } else {
+                    d.edit.put(anchor, head);
+                }
             }),
             _ => {}
         }
@@ -749,7 +1329,11 @@ impl App {
                 let close = self.cfg.auto_close_brackets;
                 self.edit(tx, |d| {
                     d.edit.preedit.clear();
-                    d.type_text(t, close);
+                    let close = close && d.edit.more.is_empty();
+                    d.each(|d| {
+                        d.type_text(t, close);
+                        true
+                    });
                 });
                 true
             }
@@ -764,17 +1348,24 @@ impl App {
     }
 
     pub fn paste_code(&mut self, s: &str, tx: &mut Tx) {
-        self.edit(tx, |d| d.insert(s, false));
+        self.edit(tx, |d| d.paste(s));
     }
 
     /// Runs an editing shortcut.
     pub fn perform_edit(&mut self, action: Action, tx: &mut Tx) -> bool {
         match action {
             Action::EditCopy | Action::EditCut => {
-                let Some((r, s)) = self.shown_code().and_then(Doc::to_copy) else { return false };
+                let Some(s) = self.shown_code().and_then(Doc::copied) else { return false };
                 tx.copy(s);
                 if action == Action::EditCut {
-                    self.edit(tx, |d| d.change(r.clone(), "", r.start, r.start, false));
+                    self.edit(tx, |d| {
+                        d.each(|d| {
+                            if let Some((r, _)) = d.to_copy() {
+                                d.change(r.clone(), "", r.start, r.start, false);
+                            }
+                            true
+                        });
+                    });
                 }
             }
             Action::EditPaste => {
@@ -792,6 +1383,15 @@ impl App {
             }),
             Action::Undo => self.edit(tx, |d| { d.undo(false); }),
             Action::Redo => self.edit(tx, |d| { d.undo(true); }),
+            Action::ToggleComment => self.edit(tx, Doc::toggle_comment),
+            Action::MoveLineUp | Action::MoveLineDown => self.edit(tx, |d| d.move_lines(action == Action::MoveLineDown)),
+            Action::CopyLineUp | Action::CopyLineDown => self.edit(tx, |d| d.duplicate_lines(action == Action::CopyLineDown)),
+            Action::AddCaretAbove | Action::AddCaretBelow => {
+                let limit = self.cfg.wrap_column;
+                self.edit(tx, |d| d.add_caret(action == Action::AddCaretBelow, limit));
+            }
+            Action::SelectNext => self.edit(tx, Doc::select_next),
+            Action::SelectAllFound => self.edit(tx, Doc::select_all_found),
             _ => return false,
         }
         true
@@ -922,7 +1522,7 @@ mod tests {
     fn press(d: &mut Doc, key: Key, f: impl Fn(&mut Mods)) {
         let mut mods = Mods::default();
         f(&mut mods);
-        d.key(&KeyEvent { key, mods }, 10, true, 0);
+        d.keys(&KeyEvent { key, mods }, 10, true, 0);
     }
 
     #[test]
@@ -1047,6 +1647,127 @@ mod tests {
         d.insert("(", false);
         d.type_text("[", false);
         assert_eq!(text(&d), "([");
+    }
+
+    /// Carets at each `|`, the first the main one.
+    fn carets(text: &str) -> Doc {
+        let places: Vec<usize> = text.match_indices('|').enumerate().map(|(n, (i, _))| i - n).collect();
+        let mut d = doc(&text.replace('|', ""));
+        let all = places.iter().map(|&p| Caret::at(p)).collect();
+        d.edit.set_carets(all, 0);
+        d
+    }
+
+    /// The text with `|` at each caret, and `[`..`]` round what each selects.
+    fn shown(d: &Doc) -> String {
+        let mut t = text(d);
+        let mut marks: Vec<(usize, &str)> = Vec::new();
+        for k in d.edit.carets().0 {
+            if k.range().is_empty() { marks.push((k.head, "|")) } else { marks.extend([(k.range().start, "["), (k.range().end, "]")]) }
+        }
+        marks.sort_by_key(|m| std::cmp::Reverse(m.0));
+        for (at, m) in marks {
+            t.insert_str(at, m);
+        }
+        t
+    }
+
+    #[test]
+    fn many_carets_edit_as_one() {
+        let mut d = carets("|ab\n|cd\n|é\n");
+        typed(&mut d, "xy");
+        assert_eq!(shown(&d), "xy|ab\nxy|cd\nxy|é\n");
+        press(&mut d, Key::Right, |_| ());
+        press(&mut d, Key::Backspace, |_| ());
+        assert_eq!(shown(&d), "xy|b\nxy|d\nxy|\n");
+        // Typed together is one step back.
+        assert!(d.undo(false) && shown(&d) == "xya|b\nxyc|d\nxyé|\n");
+        assert!(d.undo(false) && shown(&d) == "|ab\n|cd\n|é\n" && !d.edit.dirty());
+        d.undo(true);
+        assert_eq!(text(&d), "xyab\nxycd\nxyé\n");
+        // Carets that meet become one; Escape leaves the main one.
+        let mut d = carets("a|b|c");
+        press(&mut d, Key::Backspace, |_| ());
+        press(&mut d, Key::Backspace, |_| ());
+        assert_eq!(shown(&d), "|c");
+        let mut d = carets("|a\n|b");
+        press(&mut d, Key::Escape, |_| ());
+        assert_eq!(shown(&d), "|a\nb");
+        // Many carets are one stretch, and still exact.
+        let mut d = carets(&"|x\n".repeat(100));
+        typed(&mut d, "(");
+        assert_eq!(text(&d), "(x\n".repeat(100), "no closing bracket with many");
+        assert!(d.undo(false) && text(&d) == "x\n".repeat(100) && d.edit.more.len() == 99);
+    }
+
+    #[test]
+    fn copying_and_pasting_with_carets() {
+        let mut d = carets("|one\n|two\n");
+        press(&mut d, Key::Right, |m| (m.alt, m.shift) = (true, true));
+        assert_eq!(d.copied().as_deref(), Some("one\ntwo"));
+        press(&mut d, Key::Right, |_| ());
+        d.paste("A\nB\n");
+        assert_eq!(text(&d), "oneA\ntwoB\n");
+        d.paste("z");
+        assert_eq!(shown(&d), "oneAz|\ntwoBz|\n");
+    }
+
+    #[test]
+    fn lines_comment_move_and_copy() {
+        let mut d = doc("fn a() {\n    x;\n\n    y;\n}\n");
+        d.edit.put(13, 22);
+        d.toggle_comment();
+        assert_eq!(text(&d), "fn a() {\n    // x;\n\n    // y;\n}\n");
+        d.toggle_comment();
+        assert_eq!(text(&d), "fn a() {\n    x;\n\n    y;\n}\n");
+        let mut d = Doc::new(Path::new("/x"), "a.css", false);
+        d.take(doc("a {}\n").content.unwrap());
+        d.toggle_comment();
+        assert_eq!(text(&d), "/* a {} */\n");
+        d.toggle_comment();
+        assert_eq!(text(&d), "a {}\n");
+
+        let mut d = carets("a\nb|\nc\nd|");
+        d.move_lines(false);
+        assert_eq!(shown(&d), "b|\na\nd|\nc");
+        d.move_lines(false);
+        assert_eq!(text(&d), "b\na\nd\nc", "the first line goes no higher");
+        d.move_lines(true);
+        assert_eq!(shown(&d), "a\nb|\nc\nd|");
+        d.duplicate_lines(true);
+        assert_eq!(shown(&d), "a\nb\nb|\nc\nd\nd|");
+        d.duplicate_lines(false);
+        assert_eq!(text(&d), "a\nb\nb\nb\nc\nd\nd\nd");
+        while d.undo(false) {}
+        assert_eq!(text(&d), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn selecting_what_is_selected_again() {
+        let mut d = carets("|foo bar foo foo");
+        d.select_next();
+        assert_eq!(shown(&d), "[foo] bar foo foo");
+        d.select_next();
+        d.select_next();
+        typed(&mut d, "x");
+        assert_eq!(shown(&d), "x| bar x| x|");
+        let mut d = carets("ab| ab ab");
+        d.select_all_found();
+        assert_eq!(shown(&d), "[ab] [ab] [ab]");
+        let mut d = carets("|a\nb\nc");
+        d.add_caret(true, 0);
+        d.add_caret(true, 0);
+        typed(&mut d, "-");
+        assert_eq!(text(&d), "-a\n-b\n-c");
+    }
+
+    #[test]
+    fn replacing_every_match() {
+        let mut d = carets("Foo foo\nfoo|");
+        assert_eq!(d.replace_all("foo", "bé"), 3);
+        assert_eq!(shown(&d), "bé bé\nbé|");
+        assert_eq!(d.replace_all("Bé", "x"), 0, "a capital is told apart");
+        assert!(d.undo(false) && text(&d) == "Foo foo\nfoo");
     }
 
     #[test]

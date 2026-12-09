@@ -7,7 +7,9 @@ use std::time::Duration;
 use rune::{PopupItem, PopupMenu, PointerPress, TextEdit, Tx};
 
 use crate::app::{App, EditorTab, Msg, SidebarTab};
+use crate::files;
 use crate::lsp;
+use crate::palette::Naming;
 use crate::paths::Shown;
 use crate::search::{self, Find, Found, Hit, Running};
 use crate::workspace::{Server, Workspace};
@@ -155,7 +157,7 @@ impl App {
         d.show_diff = false;
         let y = (d.wraps(limit).visual(line, 0) as f32 * lh - d.height.get() * 0.35).max(0.0);
         let at = c.at(line, 0);
-        (d.edit.anchor, d.edit.head) = (at, at);
+        d.edit.put(at, at);
         tx.scroll_to_instant(crate::edit::key_of(d), 0.0, y);
         true
     }
@@ -188,6 +190,40 @@ impl App {
         tx.focus_when_shown("find-input", false);
     }
 
+    /// Find, with what to replace matches with.
+    pub fn open_replace(&mut self, tx: &mut Tx) {
+        let had = self.find.is_some();
+        self.open_find(tx);
+        let Some(f) = &mut self.find else { return };
+        let r = f.replace.get_or_insert_with(|| TextEdit::new(""));
+        // With a query already there, the keyboard goes to what replaces it.
+        if had && !f.edit.text.is_empty() {
+            r.set_selection(0, r.text.len());
+            tx.focus_when_shown("replace-input", false);
+        }
+    }
+
+    /// Replaces the match that is shown, and shows the next.
+    pub fn replace_one(&mut self, tx: &mut Tx) {
+        self.update_find();
+        let Some((hit, with)) = self.find.as_ref().and_then(|f| Some((f.hits.get(f.at)?.clone(), f.replace.as_ref()?.text.clone()))) else { return };
+        self.edit_doc(tx, |d| {
+            let Some(c) = &d.content else { return };
+            let at = c.lines.at(hit.line).start;
+            d.replace_range(at + hit.start..at + hit.end, &with);
+        });
+        self.update_find();
+        self.show_hit();
+    }
+
+    /// Replaces every match, as one step.
+    pub fn replace_all(&mut self, tx: &mut Tx) {
+        let Some((query, with)) = self.find.as_ref().and_then(|f| Some((f.edit.text.clone(), f.replace.as_ref()?.text.clone()))) else { return };
+        let mut n = 0;
+        self.edit_doc(tx, |d| n = d.replace_all(&query, &with));
+        self.say(match n { 0 => "Nothing to replace".to_owned(), 1 => "Replaced 1".to_owned(), n => format!("Replaced {n}") });
+    }
+
     pub fn close_find(&mut self, tx: &mut Tx) {
         self.find = None;
         self.careted = None;
@@ -202,7 +238,7 @@ impl App {
         self.show_hit();
     }
 
-    fn show_hit(&mut self) {
+    pub fn show_hit(&mut self) {
         let Some(line) = self.find.as_ref().and_then(|f| f.hits.get(f.at)).map(|h| h.line) else { return };
         if let Some(d) = self.ws_mut().and_then(Workspace::current_mut) {
             d.reveal = Some(line);
@@ -432,8 +468,15 @@ impl App {
             .item(PopupItem::new("path", "Copy Path"))
             .item(PopupItem::new("rel", "Copy Relative Path"))
             .separator()
+            .item(PopupItem::new("new-file", "New File…"))
+            .item(PopupItem::new("new-folder", "New Folder…"))
+            .item(PopupItem::new("rename", "Rename…"))
+            .item(PopupItem::new("trash", "Move to Trash"))
+            .separator()
             .item(PopupItem::new("finder", "Reveal in Finder"))
             .item(PopupItem::new("app", "Open in Default App").enabled(file));
+        // What is new goes in the folder, or beside the file.
+        let dir = if file { rel.rsplit_once('/').map_or(String::new(), |d| format!("{}/", d.0)) } else { format!("{rel}/") };
         tx.popup_menu(menu, at, move |a: &mut App, id, tx| {
             let run = |args: &[&std::ffi::OsStr]| std::process::Command::new("/usr/bin/open").args(args).spawn().map(|mut c| {
                 std::thread::spawn(move || c.wait());
@@ -443,6 +486,10 @@ impl App {
                 Some("diff") => { a.open(&rel, false, true); Ok(()) }
                 Some("path") => { tx.copy(path.to_string_lossy()); Ok(()) }
                 Some("rel") => { tx.copy(rel.clone()); Ok(()) }
+                Some("new-file") => { a.open_naming(Naming::File, &dir, tx); Ok(()) }
+                Some("new-folder") => { a.open_naming(Naming::Folder, &dir, tx); Ok(()) }
+                Some("rename") => { a.open_naming(Naming::Rename(rel.clone()), &rel, tx); Ok(()) }
+                Some("trash") => { a.trash_path(&rel); Ok(()) }
                 Some("finder") => run(&["-R".as_ref(), path.as_os_str()]),
                 Some("app") => run(&[path.as_os_str()]),
                 _ => Ok(()),
@@ -451,6 +498,86 @@ impl App {
                 a.say(e.to_string());
             }
         });
+    }
+}
+
+// Files and folders.
+impl App {
+    /// Asks for a new file's or folder's name, beside the open file.
+    pub fn ask_new(&mut self, file: bool, tx: &mut Tx) {
+        if self.ws().is_none() { return; }
+        let dir = self.doc().and_then(|d| d.rel.rsplit_once('/')).map_or(String::new(), |d| format!("{}/", d.0));
+        self.open_naming(if file { Naming::File } else { Naming::Folder }, &dir, tx);
+    }
+
+    /// Does what a name was typed for, off the UI thread.
+    pub fn name_path(&mut self, naming: Naming, typed: &str) {
+        let rel = match files::checked(typed) {
+            Ok(rel) => rel,
+            Err(e) => return self.say(e),
+        };
+        let Some(root) = self.ws().map(|w| w.root().clone()) else { return };
+        if matches!(&naming, Naming::Rename(from) if *from == rel) {
+            return;
+        }
+        self.task(move || {
+            let result = match &naming {
+                Naming::File => files::make(&root, &rel, true),
+                Naming::Folder => files::make(&root, &rel, false),
+                Naming::Rename(from) => files::rename(&root, from, &rel),
+            };
+            Msg::Fs { root, result }
+        });
+    }
+
+    pub fn trash_path(&mut self, rel: &str) {
+        let Some(root) = self.ws().map(|w| w.root().clone()) else { return };
+        let rel = rel.to_owned();
+        self.task(move || Msg::Fs { result: files::trash(&root, &rel), root });
+    }
+
+    /// Follows up on what was done to the files.
+    pub fn fs_done(&mut self, root: &Path, result: Result<files::Done, String>) {
+        let done = match result {
+            Ok(d) => d,
+            Err(e) => return self.say(e),
+        };
+        let Some(i) = self.spaces.iter().position(|w| w.root() == root) else { return };
+        match done {
+            files::Done::Made { rel, file } => {
+                if file && i == self.active {
+                    self.open(&rel, false, false);
+                }
+            }
+            // Open files keep what was typed in them, under their new names.
+            files::Done::Renamed { from, to } => {
+                let w = &mut self.spaces[i];
+                let mut moved = Vec::new();
+                for d in w.docs.iter_mut().filter(|d| files::within(&d.rel, &from)) {
+                    let old = std::mem::replace(&mut d.path, root.join(format!("{to}{}", &d.rel[from.len()..])));
+                    d.rel = format!("{to}{}", &d.rel[from.len()..]);
+                    moved.push((old, d.rel.clone()));
+                }
+                for (old, rel) in moved {
+                    self.spaces[i].forget(&old);
+                    if i == self.active {
+                        self.load(rel);
+                    }
+                }
+                self.say(format!("Renamed {from} to {to}"));
+            }
+            // What was open from there and has nothing unsaved closes.
+            files::Done::Trashed(rel) => {
+                if i == self.active {
+                    while let Some(n) = self.ws().and_then(|w| w.docs.iter().rposition(|d| files::within(&d.rel, &rel) && !d.edit.dirty())) {
+                        self.close_doc(n);
+                    }
+                }
+                self.say(format!("Moved {rel} to the Trash"));
+            }
+        }
+        self.scan(i);
+        self.sync_lsp();
     }
 }
 

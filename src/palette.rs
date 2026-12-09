@@ -37,12 +37,22 @@ pub struct Palette {
     wrong: Option<String>,
     /// The branches to choose from, for one side of a review.
     branches: Option<(Side, Vec<String>)>,
+    /// What the name typed is for, when that is what it is for.
+    naming: Option<Naming>,
     rows: Vec<(usize, Vec<usize>)>,
     at: usize,
     /// Whether a plugin serves the open file, as of `rows`.
     served: bool,
     /// The query `rows` are for.
     done: Option<(String, bool, bool, bool)>,
+}
+
+/// What a name is being typed for: a new file or folder, or another name for one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Naming {
+    File,
+    Folder,
+    Rename(String),
 }
 
 /// The side of a branch review being chosen.
@@ -65,6 +75,7 @@ enum Mode {
     Symbols,
     Themes,
     Branches,
+    Name,
 }
 
 impl Palette {
@@ -74,6 +85,9 @@ impl Palette {
         }
         if self.branches.is_some() {
             return Mode::Branches;
+        }
+        if self.naming.is_some() {
+            return Mode::Name;
         }
         match self.edit.text.chars().next() {
             Some('>') => Mode::Commands,
@@ -111,6 +125,21 @@ impl App {
     pub fn open_themes(&mut self, tx: &mut Tx) {
         self.hover = None;
         self.palette = Some(Palette { themes: Some(self.file.schema.themes()), ..Palette::default() });
+        tx.focus_when_shown(INPUT, false);
+    }
+
+    /// Asks for a path in the worktree, starting from `start`; for a new name, the name is selected.
+    pub fn open_naming(&mut self, naming: Naming, start: &str, tx: &mut Tx) {
+        self.hover = None;
+        let mut edit = TextEdit::new(start);
+        let name = start.rfind('/').map_or(0, |i| i + 1);
+        let stem = start[name..].find('.').filter(|&i| i > 0).map_or(start.len(), |i| name + i);
+        if matches!(naming, Naming::Rename(_)) {
+            edit.set_selection(name, stem);
+        } else {
+            edit.set_selection(start.len(), start.len());
+        }
+        self.palette = Some(Palette { edit, naming: Some(naming), ..Palette::default() });
         tx.focus_when_shown(INPUT, false);
     }
 
@@ -201,7 +230,7 @@ impl App {
             Mode::Themes => fuzzy::best(&query, p.themes.iter().flatten().map(String::as_str), SHOWN),
             Mode::Branches if query.is_empty() => (0..p.branches.as_ref().map_or(0, |b| b.1.len()).min(500)).map(|i| (i, Vec::new())).collect(),
             Mode::Branches => fuzzy::best(&query, p.branches.iter().flat_map(|b| &b.1).map(String::as_str), SHOWN),
-            Mode::Lines => Vec::new(),
+            Mode::Lines | Mode::Name => Vec::new(),
         };
         p.at = match &p.themes {
             // Nothing typed: the one in use, so that opening this changes nothing.
@@ -279,6 +308,11 @@ impl App {
                 };
                 self.open_review(against, tx);
             }
+            Mode::Name => {
+                let (Some(naming), typed) = (p.naming.clone(), p.edit.text.clone()) else { return };
+                self.close_palette(tx);
+                self.name_path(naming, &typed);
+            }
             Mode::Lines => {
                 let line = p.query().parse::<usize>().ok();
                 let rel = self.doc().map(|d| d.rel.clone());
@@ -306,7 +340,7 @@ fn marked(t: &str, places: &[usize], th: &Theme, rest: rune::Color) -> El {
 pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
     let k = &th.kit;
     let input = text_input(&p.edit, k.ty.body).key(INPUT).label("Go to").single_line().w_full().color(th.fg).caret(th.fg, th.selection)
-        .placeholder(if p.themes.is_some() { "Choose a theme" } else if let Some((side, _)) = &p.branches {
+        .placeholder(if p.naming.is_some() { "Path in the project" } else if p.themes.is_some() { "Choose a theme" } else if let Some((side, _)) = &p.branches {
             if *side == Side::Base { "Compare with a branch" } else { "Review a branch" }
         } else if p.served { "Go to a file, or type  > command   : line   @ symbol" } else { "Go to a file, or type  > command   : line" }, k.c.text_faint)
         .on_edit(|a: &mut App| &mut a.palette.get_or_insert_default().edit)
@@ -364,7 +398,7 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
                 line.child(marked(name, places, th, th.fg).font(k.ty.ui_compact).grow(1.0).min_w(0.0).truncate())
                     .child(text(note).font(k.ty.small).color(k.c.text_faint))
             }
-            Mode::Lines => continue,
+            Mode::Lines | Mode::Name => continue,
         };
         list = list.child(line);
     }
@@ -374,6 +408,13 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
             (Ok(n), Some(_)) => Some(format!("Go to line {n}")),
             (_, Some(c)) => Some(format!("A line from 1 to {}", c.lines.len())),
         },
+        Mode::Name => Some(match (crate::files::checked(&p.edit.text), &p.naming) {
+            (Err(e), _) => e,
+            (Ok(rel), Some(Naming::Rename(from))) if rel == *from => "Type another name".into(),
+            (Ok(rel), Some(Naming::Rename(from))) => format!("Rename {from} to {rel}"),
+            (Ok(rel), Some(Naming::Folder)) => format!("Make the folder {rel}"),
+            (Ok(rel), _) => format!("Make the file {rel}"),
+        }),
         Mode::Files if p.files.is_none() && a.ws().is_some() => Some("Listing files".into()),
         Mode::Symbols if p.served && p.symbols.is_none() => Some("No symbols yet".into()),
         _ if p.rows.is_empty() => Some("Nothing matches".into()),
@@ -383,7 +424,13 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
         list = list.child(row().h(ui::ROW_LARGE).px(ui::M).center_y().child(text(s).font(k.ty.ui_compact).color(k.c.text_faint)));
     }
     // What the keys do, quietly.
-    let (enter, escape) = match mode { Mode::Themes => ("keep", "undo"), Mode::Commands => ("run", "close"), Mode::Branches => ("choose", "close"), _ => ("go", "close") };
+    let (enter, escape) = match mode {
+        Mode::Themes => ("keep", "undo"),
+        Mode::Commands => ("run", "close"),
+        Mode::Branches => ("choose", "close"),
+        Mode::Name => (if matches!(p.naming, Some(Naming::Rename(_))) { "rename" } else { "make" }, "close"),
+        _ => ("go", "close"),
+    };
     let foot = row().w_full().h(ui::BAR).px(ui::XL).gap(ui::XL).center_y().border_sides([1.0, 0.0, 0.0, 0.0], th.border)
         .child(ui::key_hint(th, "↑↓", "choose")).child(ui::key_hint(th, "↩", enter)).child(ui::key_hint(th, "esc", escape));
     let card = ui::card(th).key("palette").w_full().max_w(640.0).min_h(0.0).shrink()

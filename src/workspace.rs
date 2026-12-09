@@ -62,9 +62,12 @@ pub struct Workspace {
     pub term: usize,
     pub servers: Vec<Server>,
     pub used: u64,
-    /// A scan is running, and whether another is wanted after it.
+    /// A scan is running, and what to look at again after it.
     pub scanning: bool,
-    pub rescan: bool,
+    pub rescan: Need,
+    /// Out of sight, its changes are looked at again no sooner than this, and whether they're due.
+    pub quiet: f64,
+    pub stale: bool,
     /// Editor tabs by when they were last on, latest first.
     pub recent_tabs: Vec<TabRef>,
     /// The changes' rows.
@@ -108,11 +111,38 @@ pub fn scan(root: &Path, open: &HashSet<String>) -> Listing {
     out
 }
 
+/// What a scan looks at: the folders shown, `git status`, and the commits and worktrees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Need {
+    pub list: bool,
+    pub status: bool,
+    pub history: bool,
+}
+
+impl Need {
+    pub const NONE: Need = Need { list: false, status: false, history: false };
+    pub const ALL: Need = Need { list: true, status: true, history: true };
+    pub const STATUS: Need = Need { list: false, status: true, history: false };
+
+    pub fn any(self) -> bool { self.list || self.status || self.history }
+}
+
+impl std::ops::BitOrAssign for Need {
+    fn bitor_assign(&mut self, o: Need) {
+        self.list |= o.list;
+        self.status |= o.status;
+        self.history |= o.history;
+    }
+}
+
 impl Workspace {
+    /// Whether the folder `dir` is listed in the tree, so a change in it shows there.
+    pub fn shows(&self, dir: &str) -> bool { dir.is_empty() || self.open_dirs.contains(dir) }
+
     pub fn new(tree: Worktree) -> Workspace {
         Workspace {
             tree, files: TreeModel::new().key("files"), open_dirs: HashSet::new(), changes: Changes::default(), commits: Vec::new(), commit_message: rune::TextEdit::new(""), git_busy: false, listed: false,
-            docs: Vec::new(), doc: 0, reviews: Vec::new(), terms: Vec::new(), term: 0, servers: Vec::new(), used: 0, scanning: false, rescan: false,
+            docs: Vec::new(), doc: 0, reviews: Vec::new(), terms: Vec::new(), term: 0, servers: Vec::new(), used: 0, scanning: false, rescan: Need::NONE, quiet: 0.0, stale: false,
             recent_tabs: Vec::new(), changes_shown: Shown::default(), staged_shown: Shown::default(),
         }
     }

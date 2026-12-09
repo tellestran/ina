@@ -760,6 +760,19 @@ fn find_bar(th: &Theme, f: &crate::search::Find) -> El {
                 _ => false,
             })))
         .child(row().w(64.0).justify_end().child(text(said).font(k.ty.small).color(if n == 0 { th.warning } else { k.c.text_faint }).nowrap()))
+        .children(f.replace.as_ref().map(|r| {
+            row().min_w(0.0).shrink().gap(ui::S).center_y()
+                .child(row().w(150.0).min_w(40.0).shrink().child(ui::typed(th, "replace-input", r, "Replace")
+                    .on_edit(|a: &mut App| a.find.get_or_insert_default().replace.get_or_insert_with(|| rune::TextEdit::new("")))
+                    .on_input_key(|a: &mut App, ev, tx: &mut Tx| match ev.key {
+                        rune::Key::Enter if ev.mods.cmd => { tx.instant(); a.replace_all(tx); true }
+                        rune::Key::Enter => { tx.instant(); a.replace_one(tx); true }
+                        rune::Key::Escape => { tx.instant(); a.close_find(tx); true }
+                        _ => false,
+                    })))
+                .child(ui::action(th, "replace-one", "Replace", |a, tx| a.replace_one(tx)))
+                .child(ui::action(th, "replace-all", "All", |a, tx| a.replace_all(tx)))
+        }))
         .child(button(th, "find-close".into(), &CLOSE, "Close", |a, tx| a.close_find(tx)))
 }
 
@@ -863,18 +876,25 @@ fn diff_line(a: &App, t: &Theme, visual: usize, font: TextStyle, adv: f32, gutte
     let mut row_view = row().w_full().h(font.line_height);
     if a.split || r.new.is_none() {
         let original = d.old_line(r);
-        let content = &original[left.start.min(original.len())..left.end.min(original.len())];
+        let (from, to) = (left.start.min(original.len()), left.end.min(original.len()));
+        let content = &original[from..to];
+        // The words taken out, more strongly than the line.
+        let spans = d.diff_words(index, false).map(|w| (w.start.clamp(from, to) - from, w.end.clamp(from, to) - from))
+            .filter(|(a, b)| a < b).map(|(a, b)| { let mut s = Span::new(a, b); s.bg = Some(t.deleted.alpha(WORDS_ALPHA)); s });
         let mut old = row().h(font.line_height)
             .child(row().w(gutter).pr(20.0).justify_end().child(text(r.old.filter(|_| left.start == 0).map_or(String::new(), |n| n.to_string())).font(font).color(t.gutter)))
-            .child(text(content.to_owned()).font(font).color(t.fg).nowrap()
+            .child(rich(content, spans.into_iter().collect()).font(font).color(t.fg).nowrap()
                 .selectable(r.old.is_some()).selection_color(t.selection));
         if r.removed.is_some() { old = old.fill(t.deleted.alpha(0.15)); }
         if a.split { old = old.w(diff_half(d)).clip_soft(0.0); } else { old = old.w_full(); }
         row_view = row_view.child(old);
     }
     if let Some(i) = r.new.filter(|_| right.start != usize::MAX) {
-        let mut working = line(a, t, i, right.clone(), font, adv, gutter).key(if right.start == 0 { format!("working-line-{i}") } else { format!("working-line-{i}-{}", right.start) }).grow(1.0).min_w(0.0);
-        if r.added { working = working.fill(t.added.alpha(0.15)); }
+        // The diff's tint says what changed, from the gutter on, as the removed line's does.
+        let tint = r.added.then(|| t.added.alpha(0.15));
+        let words = d.diff_words(index, true);
+        let mut working = line(a, t, i, right.clone(), font, adv, gutter, Some((tint, words))).key(if right.start == 0 { format!("working-line-{i}") } else { format!("working-line-{i}-{}", right.start) }).grow(1.0).min_w(0.0);
+        if let Some(c) = tint { working = working.fill(c); }
         if a.split { working = working.w(diff_half(d)); }
         row_view = row_view.child(working.on_drag(move |a: &mut App, g: &mut Drag, tx: &mut Tx| {
             let Some(d) = a.doc() else { return };
@@ -900,7 +920,7 @@ fn code(a: &App, th: &Theme, d: &Doc, c: &doc::Loaded) -> El {
     let width = if diff && a.split { diff_half(d) + (gutter + (widest as f32 + 4.0) * adv).max(diff_half(d)) } else { gutter + (widest as f32 + 4.0) * adv };
     let rows = col().selection_group(diff).key(format!("lines:{}", d.rel)).w_full().min_w(width.max(d.width.get())).pb(120.0)
         .growth(GrowthSpec::default())
-        .virtual_rows(count, font.line_height, |_: &App, i| format!("L{i}").into(), move |a: &App, i| if diff { diff_line(a, &t, i, font, adv, gutter) } else { let (n, _, part) = wraps.segment(i); line(a, &t, n, part, font, adv, gutter) })
+        .virtual_rows(count, font.line_height, |_: &App, i| format!("L{i}").into(), move |a: &App, i| if diff { diff_line(a, &t, i, font, adv, gutter) } else { let (n, _, part) = wraps.segment(i); line(a, &t, n, part, font, adv, gutter, None) })
         .virtual_rows_version((count, d.edit.version, diff, a.split, a.cfg.wrap_column, if diff && a.split { d.width.get().to_bits() } else { 0 }))
         .virtual_overscan(0.75, 0.4);
     let (scroll, height, width) = (d.scroll.clone(), d.height.clone(), d.width.clone());
@@ -933,7 +953,13 @@ fn code(a: &App, th: &Theme, d: &Doc, c: &doc::Loaded) -> El {
     })).pin(None, Some(0.0), Some(0.0), Some(0.0)).w(4.0).a11y_hidden().inert())
 }
 
-fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextStyle, adv: f32, gutter: f32) -> El {
+/// How strongly the words changed on a line show, over the line's own tint.
+const WORDS_ALPHA: f32 = 0.38;
+
+/// `diff` is the row's tint in a diff, where the tint shows the change instead of a mark, and the
+/// bytes of the line its words changed in.
+#[allow(clippy::too_many_arguments)]
+fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextStyle, adv: f32, gutter: f32, diff: Option<(Option<rune::Color>, Option<std::ops::Range<usize>>)>) -> El {
     let Some((d, c)) = a.doc().and_then(|d| Some((d, d.content.as_ref()?))) else { return el() };
     let raw = c.line(i);
     let offset = part.start.min(raw.len());
@@ -962,6 +988,10 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
             problems.push(el().absolute(x, font.line_height - 3.0).size(w, 2.0).radius(1.0).fill(color.alpha(0.9)).inert());
         }
     }
+    if let Some((_, Some(w))) = &diff {
+        let color = t.added.alpha(WORDS_ALPHA);
+        spans = over(spans, w.start.saturating_sub(offset).min(end), w.end.saturating_sub(offset).min(end), |s| s.bg = Some(color));
+    }
     if let Some(f) = &a.find {
         for (n, h) in f.on(i).take_while(|(_, h)| h.start < offset + end) {
             let color = t.accent.alpha(if n == f.at { 0.55 } else { 0.22 });
@@ -969,13 +999,17 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
         }
     }
     let lh = font.line_height;
-    let mark = c.mark(i).map(|m| match m {
+    let mark = c.mark(i).filter(|_| diff.is_none()).map(|m| match m {
         Mark::Added => el().absolute(gutter - 10.0, 0.0).size(3.0, lh).fill(t.added),
         Mark::Modified => el().absolute(gutter - 10.0, 0.0).size(3.0, lh).fill(t.modified),
         Mark::Removed => el().absolute(gutter - 10.0, -2.0).size(6.0, 4.0).radius(2.0).fill(t.deleted),
     });
     let here = d.marked == Some(i);
     let mut number = row().w(gutter).h(lh).fill(t.bg).justify_end().pr(20.0).sticky_left(0.0);
+    // Opaque, to cover the code scrolled under it, so the tint is laid on top.
+    if let Some((Some(c), _)) = diff {
+        number = number.child(el().absolute(0.0, 0.0).size(gutter, lh).fill(c));
+    }
     if here {
         number = number.child(el().absolute(0.0, 0.0).size(gutter, lh).fill(t.accent.alpha(0.10)));
     }
@@ -999,20 +1033,28 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
     let guides = (1..depth.min(12)).map(|g| el().absolute((g * c.indent) as f32 * adv, 0.0).size(1.0, lh).fill(t.fg.alpha(0.07)).inert());
     // The selection, the caret, and what an input method is composing at it.
     let start = offset + c.lines.get(i).map_or(0, |l| l.start);
-    let (sel, line_end) = (d.edit.range(), start + full.len());
-    let mut under = None;
-    if !sel.is_empty() && sel.start <= line_end && sel.end > start {
-        let x = |at: usize| crate::edit::x_of(full, at.saturating_sub(start), adv, font);
-        let (from, to) = (x(sel.start.max(start)), x(sel.end.min(line_end)));
-        // A selected line end shows as a little more.
-        let to = if sel.end > line_end { to + adv * 0.6 } else { to };
-        under = Some(el().absolute(from, 0.0).size((to - from).max(0.0), lh).fill(t.selection).inert());
-    }
-    let mut caret = Vec::new();
-    if d.edit.head >= start && (d.edit.head < line_end || last && d.edit.head == line_end) {
-        let x = crate::edit::x_of(full, d.edit.head - start, adv, font);
+    let line_end = start + full.len();
+    let (mut under, mut caret) = (Vec::new(), Vec::new());
+    for (k, main) in d.edit.within(start, line_end) {
+        let sel = k.range();
+        if !sel.is_empty() && sel.start <= line_end && sel.end > start {
+            let x = |at: usize| crate::edit::x_of(full, at.saturating_sub(start), adv, font);
+            let (from, to) = (x(sel.start.max(start)), x(sel.end.min(line_end)));
+            // A selected line end shows as a little more.
+            let to = if sel.end > line_end { to + adv * 0.6 } else { to };
+            under.push(el().absolute(from, 0.0).size((to - from).max(0.0), lh).fill(t.selection).inert());
+        }
+        if !(k.head >= start && (k.head < line_end || last && k.head == line_end)) {
+            continue;
+        }
+        let x = crate::edit::x_of(full, k.head - start, adv, font);
+        let bar = el().absolute((x - 1.0).max(0.0), 1.0).size(2.0, lh - 2.0).fill(t.fg.alpha(if a.code_focused { 1.0 } else { 0.4 })).inert();
+        if !main {
+            caret.push(bar);
+            continue;
+        }
         if d.edit.preedit.is_empty() {
-            caret.push(el().key("caret").absolute((x - 1.0).max(0.0), 1.0).size(2.0, lh - 2.0).fill(t.fg.alpha(if a.code_focused { 1.0 } else { 0.4 })).inert());
+            caret.push(bar.key("caret"));
         } else {
             caret.push(row().absolute(x, 0.0).h(lh).fill(t.bg).border_sides([0.0, 0.0, 1.0, 0.0], t.fg).inert()
                 .child(text(d.edit.preedit.clone()).font(font).color(t.fg).nowrap()));
