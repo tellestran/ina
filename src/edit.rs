@@ -103,6 +103,8 @@ pub struct Edit {
     stale: bool,
     colouring: bool,
     pub saving: bool,
+    /// When to save it by itself, with auto save on.
+    pub autosave: Option<f64>,
     /// What a drag started by selecting: a word or a line.
     origin: Range<usize>,
     pub preedit: String,
@@ -1168,6 +1170,7 @@ impl App {
         tx.instant();
         (self.hover, self.link) = (None, None);
         let due = tx.clock() + PAUSE;
+        let autosave = self.cfg.auto_save.then_some(self.cfg.auto_save_delay);
         let Some(d) = self.ws_mut().and_then(Workspace::current_mut) else { return };
         let mode = d.diff.as_ref().map(|diff| diff.mode());
         let (was, kept, conflict) = (d.edit.version, d.preview, d.edit.conflict);
@@ -1180,6 +1183,10 @@ impl App {
             d.recolour();
             if let Some(mode) = mode { d.prepare_diff(mode); }
             tx.wake_after(Duration::from_secs_f64(PAUSE + 0.005));
+            if let Some(delay) = autosave {
+                d.edit.autosave = Some(tx.clock() + delay);
+                tx.wake_after(Duration::from_secs_f64(delay + 0.005));
+            }
         }
         if changed && kept {
             self.keep_open();
@@ -1399,12 +1406,63 @@ impl App {
 
     pub fn save_doc(&mut self) {
         let Some(d) = self.ws_mut().and_then(Workspace::current_mut) else { return };
+        let (path, confirmed) = (d.path.clone(), d.edit.warned.take());
+        self.write_doc(&path, confirmed);
+    }
+
+    /// Saves, with auto save on, the open files that `which` picks. Never over a change on disk:
+    /// that waits for a save by hand.
+    pub fn auto_save(&mut self, which: impl Fn(&Doc) -> bool) {
+        if !self.cfg.auto_save {
+            return;
+        }
+        let paths: Vec<PathBuf> = self.spaces.iter().flat_map(|w| &w.docs)
+            .filter(|d| d.edit.dirty() && !d.edit.conflict && d.edit.warned.is_none() && which(d))
+            .map(|d| d.path.clone()).collect();
+        for p in paths {
+            self.write_doc(&p, None);
+        }
+    }
+
+    /// Saves every file typed in, as the window loses focus.
+    pub fn auto_save_all(&mut self) {
+        self.auto_save(|_| true);
+    }
+
+    /// Saves the files whose pause in typing is over, and wakes for the next.
+    fn poll_auto_save(&mut self, clock: f64, tx: &mut Tx) {
+        let delay = self.cfg.auto_save_delay;
+        let mut next: Option<f64> = None;
+        let on = self.cfg.auto_save;
+        for d in self.spaces.iter_mut().flat_map(|w| &mut w.docs) {
+            match d.edit.autosave {
+                _ if !on => d.edit.autosave = None,
+                // Still being written: what was typed since goes once that's done.
+                Some(due) if due <= clock && d.edit.saving => d.edit.autosave = Some(clock + delay),
+                _ => {}
+            }
+        }
+        self.auto_save(|d| d.edit.autosave.is_some_and(|due| due <= clock));
+        for d in self.spaces.iter_mut().flat_map(|w| &mut w.docs) {
+            // What wasn't written now, undone or changed on disk, waits for the next edit.
+            d.edit.autosave = d.edit.autosave.filter(|&due| due > clock);
+            if let Some(due) = d.edit.autosave {
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
+        }
+        if let Some(due) = next {
+            tx.wake_after(Duration::from_secs_f64(due - clock + 0.005));
+        }
+    }
+
+    fn write_doc(&mut self, path: &Path, confirmed: Option<Disk>) {
+        let Some(d) = self.spaces.iter_mut().flat_map(|w| &mut w.docs).find(|d| d.path == path) else { return };
         if !d.edit.dirty() || d.edit.saving {
             return;
         }
+        d.edit.autosave = None;
         let Some(text) = d.content.as_ref().filter(|c| c.editable()).map(|c| c.text.clone()) else { return };
         let Some(was) = d.edit.disk.clone() else { return };
-        let confirmed = d.edit.warned.take();
         d.edit.saving = true;
         d.edit.broken = true;
         let path = d.path.clone();
@@ -1448,6 +1506,7 @@ impl App {
 
     /// Colours what was edited, and tells the servers, once typing pauses.
     pub fn poll_edit(&mut self, clock: f64, tx: &mut Tx) {
+        self.poll_auto_save(clock, tx);
         let Some(d) = self.ws_mut().and_then(Workspace::current_mut) else { return };
         let paused = d.edit.due.is_some_and(|due| clock >= due);
         match d.edit.due.filter(|_| !paused) {

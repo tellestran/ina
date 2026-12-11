@@ -425,6 +425,30 @@ fn the_whole_app() {
     ui.cmd('s');
     ui.until("the deleted file is recreated", |a| !a.doc().unwrap().edit.dirty());
     assert_eq!(on_disk(), restore);
+    // With auto save on, a pause in typing saves, and so does leaving the window.
+    ui.rt.update(|a, _| (a.cfg.auto_save, a.cfg.auto_save_delay) = (true, 0.5));
+    ui.key(Key::Text("auto".into()), Mods::default());
+    assert!(ui.rt.state.doc().unwrap().edit.dirty());
+    ui.until("it saves itself", |a| !a.doc().unwrap().edit.dirty());
+    assert_eq!(on_disk(), body(&ui));
+    ui.rt.update(|a, _| a.cfg.auto_save_delay = 60.0);
+    ui.key(Key::Text("left".into()), Mods::default());
+    ui.rt.update(|a, _| a.auto_save_all());
+    ui.until("leaving saves", |a| !a.doc().unwrap().edit.dirty());
+    assert_eq!(on_disk(), body(&ui));
+    // But it never replaces what changed on disk: that waits for a save by hand.
+    ui.key(Key::Text("mine".into()), Mods::default());
+    std::fs::write(&a_ts, "theirs\n").unwrap();
+    ui.until("it is noticed", |a| a.doc().unwrap().edit.conflict);
+    ui.rt.update(|a, _| a.auto_save_all());
+    ui.pass(10);
+    assert!(on_disk() == "theirs\n" && ui.rt.state.doc().unwrap().edit.dirty());
+    ui.cmd('s');
+    ui.until("save asks before replacing", |a| a.note.as_ref().is_some_and(|n| n.0.contains("changed on disk")));
+    ui.cmd('s');
+    ui.until("it saves over it", |a| !a.doc().unwrap().edit.dirty());
+    assert!(on_disk().contains("mine"));
+    ui.rt.update(|a, _| a.cfg.auto_save = false);
     // With nothing unsaved, what an agent writes just shows.
     sh(&d, "git checkout -q src/a.ts");
     ui.until("theirs", |a| a.doc().unwrap().content.as_ref().unwrap().text.starts_with("export const a"));

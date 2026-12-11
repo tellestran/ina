@@ -48,12 +48,18 @@ pub fn build() -> rune::App<App> {
         app = app.window_placement(f.placement());
     }
     app
+        // In the app menu, under About, as in every Mac app.
+        .menu_item(rune::MenuItem::separator())
+        .menu_item(rune::MenuItem::new("Settings…", |a: &mut App, tx| {
+            a.perform(settings::keymap::Action::Settings, tx);
+        }).key_equivalent("cmd+comma".parse().expect("valid settings shortcut")).keys_first())
         .menu_item(rune::MenuItem::new("Close Tab", |a: &mut App, tx| {
             a.perform(settings::keymap::Action::CloseTab, tx);
         }).menu("File").key_equivalent("cmd+w".parse().expect("valid close shortcut")).keys_first())
         .chrome(Chrome { traffic_lights: Some((14.0, 11.0)), drag_regions: true, ..Chrome::DEFAULT })
         // A settings file behind a link isn't watched, so look when the window comes back.
-        .on_focus(|a, on, _| if on { a.reload_settings() })
+        // Leaving it saves what was typed, with auto save on.
+        .on_focus(|a, on, _| if on { a.reload_settings() } else { a.auto_save_all() })
         .on_open_files(|a, paths, _| {
             for p in paths.iter().filter(|p| p.is_dir()) {
                 a.open_project(p.clone(), Some(p.clone()));
