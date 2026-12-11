@@ -1013,8 +1013,9 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
     if here {
         number = number.child(el().absolute(0.0, 0.0).size(gutter, lh).fill(t.accent.alpha(0.10)));
     }
-    // Said once for each run of lines.
-    if let Some(b) = &d.blame
+    // Said once for each run of lines, with the column shown: inline blame keeps it otherwise.
+    if a.blame
+        && let Some(b) = &d.blame
         && let Some(at) = b.lines.get(i).filter(|at| i == 0 || b.lines.get(i - 1) != Some(at))
         && let Some((said, id)) = b.who.get(usize::from(*at))
     {
@@ -1068,16 +1069,30 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
         el().key("link").absolute(x(r.start), lh - 3.0).size(x(r.end) - x(r.start), 1.0).fill(t.accent).inert()
     });
     let linked = link.is_some();
+    // The commit that last changed the caret's line, faint after it; pointed at, what it changed.
+    let blamed = inline_blame(a, d, c, i).filter(|_| last && diff.is_none());
+    let note = blamed.as_ref().map(|(said, _)| {
+        let x = crate::edit::x_of(s, s.len(), adv, font) + 4.0 * adv;
+        (x, x + rune::text::advance(said, font))
+    });
+    let hot = note.filter(|_| blamed.as_ref().is_some_and(|b| b.1));
+    let note = blamed.zip(note).map(|((said, _), (x, _))| {
+        row().key("inline-blame").absolute(x, 0.0).h(lh).center_y().inert()
+            .child(text(said).font(font).color(t.kit.c.text_faint).nowrap())
+    });
     let mut body = row().grow(1.0).h(lh).children(guides).children(under)
         .child(rich(s, spans).font(font).color(t.fg).nowrap())
-        .children(problems).children(link).children(caret);
+        .children(note).children(problems).children(link).children(caret);
     if here {
         body = body.fill(t.accent.alpha(0.10));
     }
     let at = move |a: &App, x: f32| a.doc().and_then(|d| d.content.as_ref()).and_then(|c| doc::byte_at(c.line(i).get(offset..offset + end)?, x / adv).map(|b| b + offset));
     body = body.on_pointer_move_local(move |a: &mut App, p: PointerEvent, tx: &mut Tx| {
-        let byte = at(a, p.x);
         let spot = card_spot(a, i, p, gutter, font.line_height);
+        if hot.is_some_and(|(from, to)| (from..=to).contains(&p.x)) {
+            return a.blame_hover(i, spot, tx);
+        }
+        let byte = at(a, p.x);
         a.hover_at(byte.map(|b| (i, b)), spot, tx);
     }).on_hover_change(move |a: &mut App, inside: bool, tx: &mut Tx| {
         if !inside && a.pointer.is_some_and(|p| p.0 == i) {
@@ -1090,6 +1105,27 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
         a.code_menu(i, byte, p.window(), tx);
     }).cursor(if linked { Cursor::Pointer } else { Cursor::Text });
     row().w_full().h(lh).child(number).child(body)
+}
+
+/// Longest subject shown after a line, in characters.
+const BLAME_SUBJECT: usize = 60;
+
+/// What to say after line `i`, if it has the caret and inline blame is on, and whether it is a
+/// commit: "who, when • subject".
+fn inline_blame(a: &App, d: &Doc, c: &doc::Loaded, i: usize) -> Option<(String, bool)> {
+    if !a.cfg.inline_blame || d.edit.dirty() || !d.edit.preedit.is_empty() || c.place(d.edit.head).0 != i {
+        return None;
+    }
+    let b = d.blame.as_ref()?;
+    let at = usize::from(*b.lines.get(i)?);
+    let (said, id) = b.who.get(at)?;
+    let subject = b.about.get(at).map_or("", |x| x.0.as_str());
+    if id.is_none() || subject.is_empty() {
+        return Some((said.clone(), id.is_some()));
+    }
+    let short: String = subject.chars().take(BLAME_SUBJECT).collect();
+    let more = if short.len() < subject.len() { "…" } else { "" };
+    Some((format!("{said} • {short}{more}"), true))
 }
 
 /// Where a card for line `i` goes, by where in it the pointer is: where the pane has room.

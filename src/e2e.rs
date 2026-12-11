@@ -797,7 +797,23 @@ fn the_whole_app() {
     ui.until("who wrote it", |a| a.doc().unwrap().blame.as_ref().is_some_and(|b| b.lines.len() >= 2));
     assert!(ui.texts().iter().any(|t| t.starts_with("t, ")));
     ui.cmd_shift('b');
-    assert!(ui.rt.state.doc().unwrap().blame.is_none());
+    // The column goes; the caret's line still says which commit last changed it, and pointed at,
+    // what that commit did there.
+    ui.rt.update(|a, _| a.ws_mut().unwrap().current_mut().unwrap().edit.put(0, 0));
+    ui.frame();
+    let said = ui.texts().into_iter().filter(|t| t.starts_with("t, ")).collect::<Vec<_>>();
+    assert!(said.len() == 1 && said[0].ends_with(" • x"), "{said:?}");
+    let (x, y) = ui.rt.find("inline-blame").expect("the caret's line says");
+    ui.rt.pointer_move(x, y);
+    ui.until("what the commit changed", |a| a.hover.as_ref().and_then(|h| h.text.as_ref()).is_some_and(|t| t.starts_with("**x**") && t.contains("+one")));
+    assert!(ui.rt.find("hover-card").is_some());
+    ui.rt.pointer_move(x, y + 200.0);
+    ui.until("the card goes", |a| a.hover.as_ref().is_none_or(|h| h.commit.is_none()));
+    // And it can be turned off.
+    ui.rt.update(|a, _| a.cfg.inline_blame = false);
+    ui.frame();
+    assert!(ui.rt.find("inline-blame").is_none());
+    ui.rt.update(|a, _| a.cfg.inline_blame = true);
     ui.click("tab-files");
     // Markdown as it reads.
     sh(&d, "git checkout -q notes.md; printf '# Big title\n\n- point\n' > read.md");

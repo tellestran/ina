@@ -264,8 +264,12 @@ pub fn log(dir: &Path, n: usize) -> Vec<Commit> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Blame {
     pub lines: Vec<u16>,
+    /// Each line's number, from 1, in the commit that last changed it.
+    pub orig: Vec<u32>,
     /// What to say, and the commit; none for what isn't committed.
     pub who: Vec<(String, Option<String>)>,
+    /// Beside `who`: the commit's subject, and the file's path in it.
+    pub about: Vec<(String, String)>,
 }
 
 pub fn blame(dir: &Path, path: &str) -> Option<Blame> {
@@ -278,26 +282,81 @@ fn parse_blame(out: &str, now: u64) -> Blame {
     let mut b = Blame::default();
     let mut known: std::collections::HashMap<String, u16> = Default::default();
     let (mut id, mut author, mut time, mut fresh) = (String::new(), String::new(), 0, false);
+    let (mut orig, mut summary, mut file) = (0, String::new(), String::new());
     for line in out.split('\n') {
         if line.starts_with('\t') {
             let at = *known.entry(id.clone()).or_insert_with(|| {
                 let none = id.bytes().all(|b| b == b'0');
                 let said = if none { "Not committed".into() } else { format!("{author}, {}", ago(now.saturating_sub(time))) };
                 b.who.push((said, (!none).then(|| id.clone())));
+                b.about.push((summary.clone(), file.clone()));
                 (b.who.len() - 1).min(usize::from(u16::MAX)) as u16
             });
             b.lines.push(at);
+            b.orig.push(orig);
             fresh = false;
         } else if let Some(a) = line.strip_prefix("author ") {
             author = a.to_owned();
         } else if let Some(t) = line.strip_prefix("author-time ") {
             time = t.parse().unwrap_or(0);
-        } else if !fresh && let Some((sha, _)) = line.split_once(' ').filter(|x| x.0.len() >= 40 && x.0.bytes().all(|b| b.is_ascii_hexdigit())) {
+        } else if let Some(t) = line.strip_prefix("summary ") {
+            summary = t.to_owned();
+        } else if let Some(t) = line.strip_prefix("filename ") {
+            file = t.to_owned();
+        } else if !fresh && let Some((sha, rest)) = line.split_once(' ').filter(|x| x.0.len() >= 40 && x.0.bytes().all(|b| b.is_ascii_hexdigit())) {
             id = sha.to_owned();
+            orig = rest.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
             fresh = true;
         }
     }
     b
+}
+
+/// Lines of a change shown at most.
+const CHANGE_LINES: usize = 40;
+
+/// What commit `id` was, and what it did around line `line` (from 1) of `file`, which is the
+/// file's path in it: Markdown for a card.
+pub fn change(dir: &Path, id: &str, file: &str, line: u32) -> Option<String> {
+    let out = bounded(dir, &["show", "--no-color", "--no-ext-diff", "--no-textconv", "--no-show-signature", "-U3",
+        "--date=format:%Y-%m-%d %H:%M", "--format=%an%x1f%ad%x1f%B%x1e", id, "--", file], 4 << 20)?;
+    let out = String::from_utf8_lossy(&out);
+    let (head, patch) = out.split_once('\x1e')?;
+    let mut f = head.splitn(3, '\x1f');
+    let (author, date, message) = (f.next()?, f.next()?, f.next()?.trim());
+    let (subject, body) = message.split_once('\n').map_or((message, ""), |(s, b)| (s, b.trim()));
+    let short = &id[..id.len().min(8)];
+    let mut card = format!("**{}**\n\n", subject.trim());
+    if !body.is_empty() {
+        card += &format!("{body}\n\n");
+    }
+    card += &format!("{author} · {date} · `{short}`\n");
+    if let Some(h) = hunk(patch, line) {
+        card += &format!("\n```diff\n{h}\n```\n");
+    }
+    Some(card)
+}
+
+/// The hunk of `patch` whose new side has `line` (from 1), else its first; cut short if long.
+fn hunk(patch: &str, line: u32) -> Option<String> {
+    let mut hunks: Vec<(u32, u32, Vec<&str>)> = Vec::new();
+    for l in patch.lines() {
+        if let Some(h) = l.strip_prefix("@@ ") {
+            // "-a,b +c,d @@ …": where it starts on the new side, and for how many lines.
+            let new = h.split(' ').find_map(|p| p.strip_prefix('+')).unwrap_or("0");
+            let (start, len) = new.split_once(',').map_or((new, "1"), |x| x);
+            hunks.push((start.parse().unwrap_or(0), len.parse().unwrap_or(1), vec![l]));
+        } else if let Some(h) = hunks.last_mut().filter(|_| !l.starts_with("\\ ")) {
+            h.2.push(l);
+        }
+    }
+    let i = hunks.iter().position(|h| (h.0..h.0 + h.1.max(1)).contains(&line)).unwrap_or(0);
+    let lines = &hunks.get(i)?.2;
+    let mut out = lines[..lines.len().min(CHANGE_LINES)].join("\n");
+    if lines.len() > CHANGE_LINES {
+        out += &format!("\n… {} more lines", lines.len() - CHANGE_LINES);
+    }
+    Some(out)
 }
 
 /// How long ago, in one unit.
@@ -387,7 +446,13 @@ pub mod tests {
         let l = log(&d, 5);
         assert_eq!(l.iter().map(|c| &*c.subject).collect::<Vec<_>>(), ["second", "first | x"]);
         let b = blame(&d, "f").unwrap();
-        assert_eq!(b.lines, [0, 0, 1, 2]);
+        assert_eq!((&*b.lines, &*b.orig), (&[0, 0, 1, 2][..], &[1, 2, 3, 4][..]));
+        assert_eq!(b.about[1], ("second".into(), "f".into()));
+        // What a commit did, around a line it changed.
+        let card = change(&d, b.who[1].1.as_ref().unwrap(), "f", 3).unwrap();
+        assert!(card.starts_with("**second**") && card.contains("+author evil") && card.contains(&format!("`{}`", &l[0].id[..8])), "{card}");
+        let first = change(&d, b.who[0].1.as_ref().unwrap(), "f", 1).unwrap();
+        assert!(first.contains("**first | x**") && first.contains("+one\n+two"), "{first}");
         assert!(b.who[0].0.starts_with("t, ") && b.who[1].1.as_ref() == Some(&l[0].id) && b.who[2] == ("Not committed".into(), None));
         assert_eq!((ago(59), ago(60), ago(90_000)), ("just now".into(), "1 minute ago".into(), "1 day ago".into()));
         std::fs::remove_dir_all(d).unwrap();
@@ -404,6 +469,7 @@ pub mod tests {
         crate::search::files(&d);
         log(&d, 5);
         blame(&d, "a");
+        change(&d, "HEAD", "a", 1);
         assert!(!d.join("ran").exists());
         std::fs::remove_dir_all(d).unwrap();
     }

@@ -35,6 +35,8 @@ pub enum Msg {
     /// What a scan looked at again, as its [`Need`] asked.
     Scanned { root: PathBuf, listing: Option<Listing>, changes: Option<Changes>, commits: Option<Vec<git::Commit>>, trees: Option<Vec<Worktree>> },
     Blamed { path: PathBuf, blame: git::Blame },
+    /// What a commit changed, for a card at line `line` of `path`.
+    Change { path: PathBuf, line: usize, id: String, text: Option<String> },
     Loaded { path: PathBuf, content: Box<Loaded> },
     Saved { path: PathBuf, text: Arc<String>, result: crate::save::SaveResult },
     Coloured { path: PathBuf, version: u64, tokens: Vec<(std::ops::Range<u32>, rune_kit::syntax::Syntax)>, hunks: Option<Vec<crate::marks::Hunk>>, widest: usize },
@@ -94,6 +96,8 @@ pub struct Hover {
     leave: Option<f64>,
     /// Where the pointer went from there.
     next: Option<(usize, usize, Spot)>,
+    /// The card is for this commit, shown at the end of the line, rather than for the code.
+    pub commit: Option<String>,
 }
 
 /// Where a card goes.
@@ -1103,7 +1107,7 @@ impl App {
             tx.instant();
         }
         let same = match (&self.hover, spot) {
-            (Some(h), Some((l, b))) => h.line == l && word(self.doc(), l, h.byte) == word(self.doc(), l, b),
+            (Some(h), Some((l, b))) => h.commit.is_none() && h.line == l && word(self.doc(), l, h.byte) == word(self.doc(), l, b),
             (None, None) => true,
             _ => false,
         };
@@ -1133,9 +1137,34 @@ impl App {
     fn start_hover(&mut self, line: usize, byte: usize, at: Spot, wait: f64, tx: &mut Tx) {
         let Some(path) = self.shown_code().map(|d| d.path.clone()) else { return };
         if self.ws().is_some_and(|w| w.servers_of(&path).next().is_some()) {
-            self.hover = Some(Hover { path, line, byte, at, due: tx.clock() + wait, asked: None, text: None, inside: false, leave: None, next: None });
+            self.hover = Some(Hover { path, line, byte, at, due: tx.clock() + wait, asked: None, text: None, inside: false, leave: None, next: None, commit: None });
             tx.wake_after(Duration::from_secs_f64(wait + 0.01));
         }
+    }
+
+    /// The pointer is over the commit shown at the end of line `line`: a card says what it changed.
+    pub fn blame_hover(&mut self, line: usize, at: Spot, tx: &mut Tx) {
+        tx.live_only();
+        let Some(d) = self.shown_code() else { return };
+        let Some(end) = d.content.as_ref().map(|c| c.line(line).len()) else { return };
+        let path = d.path.clone();
+        let commit = d.blame.as_ref().and_then(|b| {
+            let at = usize::from(*b.lines.get(line)?);
+            Some((b.who.get(at)?.1.clone()?, b.about.get(at)?.1.clone(), *b.orig.get(line)?))
+        });
+        // At the line's end, so that leaving the line takes the card away as it does a word's.
+        self.pointer = Some((line, end));
+        if let Some(h) = self.hover.as_mut().filter(|h| h.commit.is_some() && h.line == line && h.path == path) {
+            (h.leave, h.next) = (None, None);
+            return;
+        }
+        let Some((id, file, orig)) = commit else { return };
+        let Some(root) = self.ws().map(|w| w.root().clone()) else { return };
+        self.hover = Some(Hover { path: path.clone(), line, byte: 0, at, due: 0.0, asked: Some(Vec::new()), text: None, inside: false, leave: None, next: None, commit: Some(id.clone()) });
+        self.task(move || {
+            let text = git::change(&root, &id, &file, orig);
+            Msg::Change { path, line, id, text }
+        });
     }
 
     /// The pointer came into the card, or left it.
@@ -1255,7 +1284,7 @@ impl App {
             d.set_mode(mode);
             changed |= d.mode() != was;
         }
-        let blame = self.doc().filter(|d| self.blame && !d.edit.dirty() && d.blame.is_none() && d.content.as_ref().is_some_and(|c| c.note.is_none())).map(|d| (d.path.clone(), d.rel.clone()));
+        let blame = self.doc().filter(|d| (self.blame || self.cfg.inline_blame) && !d.edit.dirty() && d.blame.is_none() && d.content.as_ref().is_some_and(|c| c.note.is_none())).map(|d| (d.path.clone(), d.rel.clone()));
         if let Some((path, rel)) = blame.filter(|b| self.blaming.as_ref() != Some(&b.0))
             && let Some(root) = self.ws().map(|w| w.root().clone())
         {
@@ -1357,6 +1386,10 @@ impl App {
                 let Some(d) = self.ws_mut().and_then(|w| w.docs.iter_mut().find(|d| d.path == path)) else { return false };
                 d.blame = Some(blame);
             }
+            Msg::Change { path, line, id, text } => {
+                let Some(h) = self.hover.as_mut().filter(|h| h.path == path && h.line == line && h.commit.as_ref() == Some(&id)) else { return false };
+                h.text = Some(text.unwrap_or_else(|| "Git can't show this commit".into()));
+            }
             Msg::Reviewed { seq, patch } => return self.reviewed(seq, &patch),
             Msg::ReviewWritten { root, kind, path, error } => self.review_written(&root, kind, path, error),
             Msg::Searched { seq, title, results, more } => return self.searched(seq, title, results, more),
@@ -1381,6 +1414,10 @@ impl App {
                     w.show_changes(self.cfg.changes_tree);
                 }
                 if let Some(commits) = commits {
+                    // A commit, or another HEAD: who wrote what is asked again.
+                    if w.commits != commits {
+                        w.docs.iter_mut().for_each(|d| d.blame = None);
+                    }
                     w.commits = commits;
                 }
                 if let Some(listing) = listing {
@@ -1803,7 +1840,8 @@ impl App {
             Action::ReviewBranch => self.open_review(Against::BRANCH, tx),
             Action::ToggleBlame => {
                 self.blame = !self.blame;
-                if !self.blame {
+                // The caret's line still says, with inline blame on.
+                if !self.blame && !self.cfg.inline_blame {
                     self.spaces.iter_mut().flat_map(|w| &mut w.docs).for_each(|d| d.blame = None);
                 }
             }

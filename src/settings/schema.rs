@@ -67,6 +67,8 @@ pub struct Config {
     pub tabs_by_recent: bool,
     /// Edited files save themselves once typing pauses for `auto_save_delay` seconds, and when the window loses focus.
     pub auto_save: bool,
+    /// The commit that last changed the caret's line, at its end.
+    pub inline_blame: bool,
     pub auto_save_delay: f64,
     pub terminal_font_size: f32,
     /// The changes, and a search's results, in their folders rather than as a list.
@@ -112,6 +114,7 @@ impl Schema {
                     Opt { about: "Maximum characters per display line. Set to 0 to turn wrapping off.", ..opt("editor.wrap_column", "Wrap lines at", Kind::Number { min: 0.0, max: crate::doc::MAX_COLUMNS as f64, whole: true }, json!(0)) },
                     Opt { about: "Typing the closing one goes over it", ..opt("editor.auto_close_brackets", "Close brackets as they are opened", Kind::Bool, json!(true)) },
                     Opt { about: "For the next and previous editor tab; hold the modifier and press again to go further back", ..opt("editor.tabs_by_recent", "Switch tabs in the order they were used", Kind::Bool, json!(false)) },
+                    Opt { about: "At the end of the caret's line, in a saved file. Point at it for the change", ..opt("editor.inline_blame", "Show the commit that last changed the caret's line", Kind::Bool, json!(true)) },
                     Opt { about: "Once typing pauses, and when Ina loses focus. A file changed on disk is never replaced without a save by hand", ..opt("editor.auto_save", "Save files automatically", Kind::Bool, json!(false)) },
                     Opt { about: "Seconds without typing before a file is saved", ..opt("editor.auto_save_delay", "Auto save after", Kind::Number { min: 0.1, max: 60.0, whole: false }, json!(1)) },
                 ] },
@@ -197,6 +200,7 @@ impl Schema {
             auto_close_brackets: v("editor.auto_close_brackets") == true,
             tabs_by_recent: v("editor.tabs_by_recent") == true,
             auto_save: v("editor.auto_save") == true,
+            inline_blame: v("editor.inline_blame") == true,
             auto_save_delay: number("editor.auto_save_delay"),
             terminal_font_size: number("terminal.font_size") as f32,
             changes_tree: v("sidebar.changes_as_tree") == true,
