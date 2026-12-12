@@ -6,7 +6,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "6f676b65df13a536eadca
 
 [package]
 name = "ina"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "A small native code editor built on Rune"
