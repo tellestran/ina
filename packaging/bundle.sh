@@ -45,11 +45,73 @@ plutil -lint -s "$app/Contents/Info.plist"
 codesign --force --sign - --identifier dev.ina.Ina "$app"
 codesign --verify --strict "$app"
 
-mkdir "$work/dmg"
+# The disk image's window: Ina beside Applications on a background drawn for it (packaging/dmg.swift),
+# laid out by Finder itself, which keeps the layout in the image's .DS_Store.
+volume="Ina $version"
+if [ -e "/Volumes/$volume" ]; then
+  echo "A disk called $volume is mounted. Eject it first: hdiutil detach \"/Volumes/$volume\"" >&2
+  exit 1
+fi
+# Icon centres, and where Finder puts their labels, in the 660 by 420 point window.
+app_x=170 folder_x=490 icon_y=154 label_y=229
+mkdir -p "$work/dmg/.background"
 ditto "$app" "$work/dmg/Ina.app"
-ln -s /Applications "$work/dmg/Applications"
+swiftc -O -o "$work/draw" packaging/dmg.swift
+swiftc -O -o "$work/folder" packaging/folder.swift
+for scale in 1 2; do
+  "$work/draw" assets/logo.svg "$work/bg-$scale.png" "$scale" "$app_x" "$folder_x" "$icon_y" "$label_y"
+done
+tiffutil -cathidpicheck "$work/bg-1.png" "$work/bg-2.png" -out "$work/dmg/.background/background.tiff" >/dev/null 2>&1
+
+rw="$work/rw.dmg"
+hdiutil create -quiet -volname "$volume" -srcfolder "$work/dmg" -fs HFS+ -format UDRW -size 80m "$rw"
+mount=$(hdiutil attach -readwrite -noverify -noautoopen "$rw" | sed -n 's|^/dev/[^[:space:]]*[[:space:]]*Apple_HFS[[:space:]]*||p')
+[ "$mount" = "/Volumes/$volume" ] || { echo "The image mounted at '$mount', not /Volumes/$volume" >&2; exit 1; }
+detach() { for _ in 1 2 3 4 5; do hdiutil detach -quiet "$mount" && return; sleep 2; done; hdiutil detach -force "$mount"; }
+# Finder may ask once whether this terminal can control it.
+# Applications is an alias rather than a link, so it can wear its own icon (packaging/folder.swift).
+osascript -e "tell application \"Finder\" to make new alias file at disk \"$volume\" to (POSIX file \"/Applications\") with properties {name:\"Applications\"}" >/dev/null
+"$work/folder" "$mount/Applications"
+osascript <<APPLESCRIPT
+tell application "Finder"
+  tell disk "$volume"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set pathbar visible of container window to false
+    set opts to the icon view options of container window
+    set arrangement of opts to not arranged
+    set icon size of opts to 112
+    set text size of opts to 13
+    set label position of opts to bottom
+    set shows item info of opts to false
+    set background picture of opts to file ".background:background.tiff"
+    set position of item "Ina.app" of container window to {$app_x, $icon_y}
+    set position of item "Applications" of container window to {$folder_x, $icon_y}
+    close
+    open
+    -- Finder sizes a reopened window as it likes, so the size is set last, in the window it saves.
+    set the bounds of container window to {200, 120, 860, 568}
+    update without registering applications
+    delay 2
+    close
+  end tell
+end tell
+APPLESCRIPT
+# Finder writes .DS_Store when it closes the window; wait for it rather than for time.
+for _ in $(seq 20); do [ -s "$mount/.DS_Store" ] && break; sleep 0.5; done
+[ -s "$mount/.DS_Store" ] || { detach; echo "Finder didn't save the window's layout" >&2; exit 1; }
+# The disk wears the app's icon. hdiutil leaves this file out of -srcfolder, and Finder's
+# layout above drops it too, so it goes in last.
+cp assets/Ina.icns "$mount/.VolumeIcon.icns"
+SetFile -a C "$mount"
+rm -rf "$mount/.fseventsd" "$mount/.Trashes"
+sync
+detach
+
 dmg="dist/Ina-$version-$arch.dmg"
-hdiutil create -quiet -volname Ina -srcfolder "$work/dmg" -fs HFS+ -format UDZO -ov "$dmg"
+hdiutil convert -quiet "$rw" -format UDZO -imagekey zlib-level=9 -ov -o "$dmg"
 hdiutil verify -quiet "$dmg"
 
 # The app beside the image, replaced whole.

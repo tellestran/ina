@@ -7,10 +7,13 @@ apps=${1:-/Applications}
 app="$apps/Ina.app"
 
 [ -w "$apps" ] || { echo "Can't write to $apps" >&2; exit 1; }
-if [ -d /Volumes/Ina ]; then
-  echo "Ina's disk image is mounted. Eject it first: hdiutil detach /Volumes/Ina" >&2
-  exit 1
-fi
+# Its disk image is called "Ina <version>", or "Ina" before 0.2.1.
+for v in /Volumes/Ina /Volumes/Ina\ [0-9]*; do
+  if [ -d "$v" ]; then
+    echo "Ina's disk image is mounted. Eject it first: hdiutil detach \"$v\"" >&2
+    exit 1
+  fi
+done
 
 # Four cores: this runs on laptops.
 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} packaging/bundle.sh
