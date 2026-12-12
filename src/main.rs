@@ -77,5 +77,9 @@ fn main() {
         let code = plugins::command(&args[1..], &plugins::built_in(), &mut std::io::stdin().lock(), &mut std::io::stdout());
         std::process::exit(code);
     }
+    // Outside Ina.app, as with `cargo run`, there's no bundle to take the Dock's icon from.
+    if !std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/")) {
+        rune::set_app_icon(include_bytes!("../assets/Ina.icns").as_slice()).ok();
+    }
     build().run();
 }
