@@ -33,9 +33,11 @@ pub struct Palette {
     pub symbols: Option<Vec<Symbol>>,
     /// The themes to choose from, when that is what it is for.
     themes: Option<Vec<String>>,
-    /// Why the theme that is picked can't be used.
+    /// Theme preview or branch listing error.
     wrong: Option<String>,
-    /// The branches to choose from, for one side of a review.
+    /// Bind a switch to the worktree where its picker was opened.
+    switch_root: Option<std::path::PathBuf>,
+    /// The branches to choose from.
     branches: Option<(Side, Vec<String>)>,
     /// What the name typed is for, when that is what it is for.
     naming: Option<Naming>,
@@ -55,9 +57,10 @@ pub enum Naming {
     Rename(String),
 }
 
-/// The side of a branch review being chosen.
+/// What the branch picker will change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side {
+    Switch,
     /// What is reviewed.
     Target,
     /// What it is compared with.
@@ -141,6 +144,36 @@ impl App {
         }
         self.palette = Some(Palette { edit, naming: Some(naming), ..Palette::default() });
         tx.focus_when_shown(INPUT, false);
+    }
+
+    pub fn open_switcher(&mut self, tx: &mut Tx) {
+        let Some(w) = self.ws() else { return };
+        if w.git_busy { return self.say("Git is busy") }
+        let root = w.root().clone();
+        self.hover = None;
+        self.palette = Some(Palette {
+            branches: Some((Side::Switch, Vec::new())), switch_root: Some(root.clone()), ..Palette::default()
+        });
+        tx.focus_when_shown(INPUT, false);
+        self.task(move || Msg::LocalBranches { result: crate::git::local_branches(&root), root });
+    }
+
+    pub fn receive_branches(&mut self, root: std::path::PathBuf, result: Result<Vec<String>, String>) -> bool {
+        let Some(w) = self.spaces.get(self.active).filter(|w| *w.root() == root) else { return false };
+        let Some(p) = self.palette.as_mut().filter(|p| p.switch_root.as_ref() == Some(&root)) else { return false };
+        match result {
+            Ok(names) if names.is_empty() => p.wrong = Some("No local branches yet".into()),
+            Ok(mut names) => {
+                // Keep the current branch visible even in large repositories.
+                if let Some(i) = names.iter().position(|name| *name == w.changes.branch) {
+                    names[..=i].rotate_right(1);
+                }
+                p.branches = Some((Side::Switch, names));
+            }
+            Err(e) => p.wrong = Some(e),
+        }
+        p.done = None;
+        true
     }
 
     /// Chooses a side of the branch review from the branches there are.
@@ -236,7 +269,7 @@ impl App {
             // Nothing typed: the one in use, so that opening this changes nothing.
             Some(t) if query.is_empty() => p.rows.iter().position(|r| t[r.0] == theme).unwrap_or(0),
             _ => match &p.branches {
-                Some((side, names)) if query.is_empty() => {
+                Some((side, names)) if query.is_empty() && *side != Side::Switch => {
                     let now = if *side == Side::Base { &base } else { &target };
                     p.rows.iter().position(|r| names[r.0] == *now).unwrap_or(0)
                 }
@@ -300,11 +333,19 @@ impl App {
             }
             Mode::Branches => {
                 let Some((side, name)) = row.and_then(|i| p.branches.as_ref().and_then(|(s, b)| Some((*s, b.get(i)?.clone())))) else { return };
-                let Some(Against::Branch { base, target }) = self.ws().and_then(|w| w.review(Kind::Branch)).map(|r| r.against.clone()) else { return };
+                let root = p.switch_root.clone();
                 self.close_palette(tx);
-                let against = match side {
-                    Side::Base => Against::Branch { base: Some(name), target },
-                    Side::Target => Against::Branch { base, target: (name != WORKTREE).then_some(name) },
+                if side == Side::Switch {
+                    if self.ws().map(|w| w.root()) == root.as_ref() {
+                        self.switch_branch(name);
+                    }
+                    return;
+                }
+                let Some(Against::Branch { base, target }) = self.ws().and_then(|w| w.review(Kind::Branch)).map(|r| r.against.clone()) else { return };
+                let against = if side == Side::Base {
+                    Against::Branch { base: Some(name), target }
+                } else {
+                    Against::Branch { base, target: (name != WORKTREE).then_some(name) }
                 };
                 self.open_review(against, tx);
             }
@@ -341,7 +382,7 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
     let k = &th.kit;
     let input = text_input(&p.edit, k.ty.body).key(INPUT).label("Go to").single_line().w_full().color(th.fg).caret(th.fg, th.selection)
         .placeholder(if p.naming.is_some() { "Path in the project" } else if p.themes.is_some() { "Choose a theme" } else if let Some((side, _)) = &p.branches {
-            if *side == Side::Base { "Compare with a branch" } else { "Review a branch" }
+            match side { Side::Switch => "Switch to a local branch", Side::Base => "Compare with a branch", Side::Target => "Review a branch" }
         } else if p.served { "Go to a file, or type  > command   : line   @ symbol" } else { "Go to a file, or type  > command   : line" }, k.c.text_faint)
         .on_edit(|a: &mut App| &mut a.palette.get_or_insert_default().edit)
         .on_input_key(|a: &mut App, ev, tx: &mut Tx| !ev.mods.cmd && a.palette_key(&ev.key, tx));
@@ -350,7 +391,7 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
     for (n, (i, places)) in p.rows.iter().enumerate() {
         let on = n == p.at;
         let mut line = ui::item(th, on, ui::ROW_LARGE).key(format!("palette-row:{n}")).role("option")
-            .on_press_tx(move |a: &mut App, tx: &mut Tx| {
+            .on_press(move |a: &mut App, tx: &mut Tx| {
                 tx.instant();
                 if let Some(p) = &mut a.palette {
                     p.at = n;
@@ -365,7 +406,7 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
                 let (in_dir, in_name): (Vec<usize>, Vec<usize>) = places.iter().partition(|p| **p < base);
                 let in_name: Vec<usize> = in_name.iter().map(|p| p - base).collect();
                 let color = a.ws().and_then(|w| w.status(path, false)).map_or(th.fg, |s| th.status_color(s));
-                line.child(rune::icon(rune_kit::file_icon(name), ui::ICON).color(crate::view::file_color(th, name)))
+                line.child(rune::icon(crate::file_icons::file_icon(name, k.dark), ui::ICON).color(k.c.icon_muted))
                     .child(marked(name, &in_name, th, color).font(k.ty.ui_compact))
                     .child(marked(dir, &in_dir, th, k.c.text_faint).font(k.ty.small).grow(1.0).min_w(0.0).truncate())
             }
@@ -394,7 +435,12 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
             Mode::Branches => {
                 let (base, target) = a.reviewed_branches();
                 let Some((side, name)) = p.branches.as_ref().and_then(|(s, b)| Some((*s, b.get(*i)?))) else { continue };
-                let note = if *name == if side == Side::Base { base } else { target } { "In use" } else { "" };
+                let note = match side {
+                    Side::Switch if a.ws().is_some_and(|w| w.changes.branch == *name) => "Current",
+                    Side::Base if *name == base => "In use",
+                    Side::Target if *name == target => "In use",
+                    _ => "",
+                };
                 line.child(marked(name, places, th, th.fg).font(k.ty.ui_compact).grow(1.0).min_w(0.0).truncate())
                     .child(text(note).font(k.ty.small).color(k.c.text_faint))
             }
@@ -415,6 +461,8 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
             (Ok(rel), Some(Naming::Folder)) => format!("Make the folder {rel}"),
             (Ok(rel), _) => format!("Make the file {rel}"),
         }),
+        Mode::Branches if p.switch_root.is_some() && p.branches.as_ref().is_some_and(|(_, b)| b.is_empty()) =>
+            Some(p.wrong.clone().unwrap_or_else(|| "Listing local branches…".into())),
         Mode::Files if p.files.is_none() && a.ws().is_some() => Some("Listing files".into()),
         Mode::Symbols if p.served && p.symbols.is_none() => Some("No symbols yet".into()),
         _ if p.rows.is_empty() => Some("Nothing matches".into()),
@@ -440,6 +488,6 @@ pub fn view(a: &App, th: &Theme, p: &Palette) -> El {
         .child(list.scroll_bar(k))
         .child(foot);
     col().key("palette-scrim").absolute(0.0, 0.0).w_full().h_full().pt(84.0).pb(ui::XL).px(ui::XL).items_center()
-        .on_press_tx(|a: &mut App, tx: &mut Tx| { tx.instant(); a.close_palette(tx) })
+        .on_press(|a: &mut App, tx: &mut Tx| { tx.instant(); a.close_palette(tx) })
         .child(card)
 }

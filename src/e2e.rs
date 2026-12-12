@@ -261,6 +261,50 @@ fn the_whole_app() {
     ui.until("the change", |a| a.ws().is_some_and(|w| w.changes.files.contains_key("notes.md")));
     assert!(ui.rt.state.term().is_some());
 
+    // Switching from the status bar preserves compatible working-tree edits.
+    sh(&d, "git branch feature/status-picker");
+    for branch in ["feature/status-picker", "main"] {
+        ui.click("switch-branch");
+        ui.frame();
+        ui.rt.paste(branch);
+        for _ in 0..100 {
+            ui.frame();
+            if ui.texts().iter().any(|s| s == branch) && ui.rt.find("palette-row:0").is_some() { break }
+        }
+        ui.key(Key::Enter, Mods::default());
+        assert!(ui.rt.state.palette.is_none());
+        ui.until("branch switch finishes", |a| !a.ws().unwrap().git_busy);
+        assert!(ui.rt.state.note.as_ref().is_some_and(|(s, _)| s == &format!("Switched to {branch}")), "{:?}", ui.rt.state.note);
+        ui.until("the new branch", |a| a.ws().unwrap().changes.branch == branch);
+    }
+    // Save all tabs before a switch. A concurrent disk edit must stop the batch.
+    for name in ["notes.md", "tsconfig.json"] {
+        ui.rt.update(move |a, _| a.open(name, false, false));
+        ui.until("ready to type", |a| rel(a) == Some(name) && a.code_focused);
+        ui.key(Key::Text("x".into()), Mods::default());
+        assert!(ui.rt.state.doc().unwrap().edit.dirty());
+    }
+    sh(&d, "echo external > notes.md");
+    ui.rt.update(|a, _| a.switch_branch("feature/status-picker".into()));
+    ui.frame();
+    ui.click("switch-save");
+    ui.until("save conflict stops the switch", |a| a.switching.is_none());
+    sh(&d, r#"test "$(git branch --show-current)" = main; grep -qx external notes.md; printf 'one\ntwo\n' > notes.md"#);
+    ui.rt.update(|a, _| a.switch_branch("feature/status-picker".into()));
+    ui.frame();
+    ui.click("switch-save");
+    ui.until("both tabs saved", |a| a.switching.is_none() && a.ws().unwrap().changes.branch == "feature/status-picker");
+    sh(&d, "grep -q '^x' notes.md; grep -q '^x' tsconfig.json");
+    ui.key(Key::Text("y".into()), Mods::default());
+    assert!(ui.rt.state.doc().unwrap().edit.dirty());
+    ui.rt.update(|a, _| a.switch_branch("main".into()));
+    ui.frame();
+    ui.click("switch-stash");
+    ui.until("stash and switch", |a| a.switching.is_none() && a.ws().unwrap().changes.branch == "main");
+    sh(&d, r#"git show stash:tsconfig.json | grep -q y; git diff --quiet; printf 'one\ntwo\n' > notes.md"#);
+    ui.rt.update(|a, _| { a.close_doc(1); a.close_doc(0); });
+    sh(&d, "grep -q two notes.md; git branch -d feature/status-picker");
+
     // Clicking the terminal types in it; it runs in its worktree.
     ui.click_term();
     ui.run("sh -c 'echo in-$(basename \"$PWD\")-$((6*7))'");
@@ -312,6 +356,23 @@ fn the_whole_app() {
     ui.run("exit");
     ui.until("the shell's end closes its tab and the panel", |a| a.term().is_none() && !a.saved.panel);
 
+    // Opening a nested file without using the tree loads its ancestors.
+    ui.rt.update(|a, _| a.open("src/a.ts", false, false));
+    ui.until("tree follows the nested file", |a| a.ws().unwrap().files.is_selected("src/a.ts"));
+    ui.rt.update(|a, _| a.open("notes.md", false, false));
+    ui.until("tree follows a second tab", |a| a.ws().unwrap().files.is_selected("notes.md"));
+    ui.click("src");
+    ui.click("doc:src/a.ts");
+    ui.until("switching tabs reopens the folder", |a| {
+        let w = a.ws().unwrap();
+        w.open_dirs.contains("src") && w.files.is_selected("src/a.ts")
+    });
+    ui.rt.update(|a, _| a.close_doc(0));
+    ui.until("closing the tab follows its successor", |a| a.ws().unwrap().files.is_selected("notes.md"));
+    ui.rt.update(|a, _| a.close_doc(0));
+    ui.frame();
+    ui.click("src");
+
     // The tree opens folders and files; a click previews, the next replaces it.
     ui.click("src");
     ui.until("src lists", |a| a.ws().unwrap().files.contains("src/a.ts"));
@@ -342,6 +403,12 @@ fn the_whole_app() {
     }
     assert!(body(&ui).contains("\nhi export const b") && ui.texts().iter().any(|t| t.starts_with("hi export")), "{}", body(&ui));
     assert!(ui.rt.state.doc().unwrap().edit.dirty() && !ui.rt.state.doc().unwrap().preview && on_disk() == before);
+    ui.rt.update(|a, _| a.switch_branch("feat".into()));
+    ui.frame();
+    assert!(ui.rt.find("switch-save").is_some() && ui.rt.find("switch-stash").is_some());
+    ui.click("switch-cancel");
+    assert!(ui.rt.state.switching.is_none());
+    assert!(!ui.rt.state.ws().unwrap().git_busy && ui.rt.state.doc().unwrap().edit.dirty());
     let mark = |ui: &Ui, i: usize| ui.rt.state.doc().unwrap().content.as_ref().unwrap().mark(i);
     assert_eq!(mark(&ui, 1), Some(crate::doc::Mark::Modified), "marked with the key that did it");
     let coloured = |ui: &Ui| { let c = ui.rt.state.doc().unwrap().content.as_ref().unwrap(); c.tokens.from(0).collect::<Vec<_>>() == crate::doc::tokens("src/a.ts", &c.text) };
@@ -583,7 +650,14 @@ fn the_whole_app() {
     ui.rt.update(|a, _| a.split = false);
     ui.click("src/new.ts");
     ui.until("the untracked file's diff", |a| a.doc().is_some_and(|d| d.rel == "src/new.ts" && d.diff.is_some()));
+    ui.click("tab-files");
+    ui.until("Files follows the diff opened in Changes", |a| a.ws().unwrap().files.is_selected("src/new.ts"));
+    ui.click("tab-changes");
     let rect = |key| ui.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+    let stage = rect("stage:src/new.ts");
+    let file = rect("change:false:src/new.ts");
+    assert!((stage[0] - file[0] - file[2] - crate::ui::S).abs() < 1.0, "{stage:?} {file:?}");
+    assert!((stage[1] + stage[3] / 2.0 - file[1] - file[3] / 2.0).abs() < 1.0);
     let viewport = rect("code:src/new.ts");
     let added = rect("working-line-0");
     assert!((added[2] - viewport[2]).abs() < 1.0, "added row {added:?}, viewport {viewport:?}");
@@ -659,6 +733,16 @@ fn the_whole_app() {
     ui.frame();
     ui.key(Key::Escape, Mods::default());
     assert!(ui.rt.state.palette.is_none());
+
+    // A newer release opens its GitHub page only when asked.
+    ui.rt.update(|a, _| {
+        a.update = Some(crate::updates::Update::Available(semver::Version::new(1, 2, 3)));
+    });
+    ui.frame();
+    assert!(ui.rt.take_url_requests().is_empty());
+    ui.click("open-update-release");
+    assert!(ui.rt.state.update.is_none());
+    assert_eq!(ui.rt.take_url_requests(), ["https://github.com/tellestran/ina/releases/tag/v1.2.3"]);
 
     // Choosing a theme: the arrows show each, Escape or anything else puts it back, Enter keeps it.
     let saved = || std::fs::read_to_string(cfg.join("config.json5")).unwrap();
@@ -937,6 +1021,14 @@ fn the_whole_app() {
         ui.rt.paste(text);
         ui.frame();
     };
+    let fonts = "'Missing Ina Font', 'JetBrains Mono', Monaco";
+    fill(&mut ui, "appearance.font_family", fonts);
+    ui.key(Key::Enter, Mods::default());
+    assert_eq!(ui.rt.state.cfg.font_family, fonts);
+    assert!(file().contains(fonts));
+    assert!(matches!(ui.rt.state.mono, rune::Family::Named("'Missing Ina Font', 'JetBrains Mono', Monaco, Menlo, monospace")));
+    ui.click("reset:appearance.font_family");
+    assert!(matches!(ui.rt.state.mono, rune::Family::SystemMono));
     fill(&mut ui, "appearance.font_size", "16.5");
     ui.key(Key::Enter, Mods::default());
     assert!(ui.rt.state.cfg.font_size == 16.5 && file().contains("font_size: 16.5"), "{}", file());
@@ -1324,6 +1416,7 @@ fn the_whole_app() {
     sh(&root, r#"test "$(git rev-parse HEAD)" = "$(git ls-remote origin 'refs/heads/*' | cut -f1)""#);
     ui.click("pull-origin");
     ui.until("the pull", |a| a.note.as_ref().is_some_and(|(n, _)| n == "Pull complete"));
+
     drop(ui);
     for p in [d, other, cfg, two] {
         std::fs::remove_dir_all(p).unwrap();

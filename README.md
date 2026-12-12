@@ -27,6 +27,8 @@ cd ~/src/my-project
 ina .
 ```
 
+Choose **Ina → Check for Updates…** to install later releases from within the app.
+
 ## Build it yourself
 
 Install Rust 1.98 or later and the Xcode Command Line Tools, then run this from the repository root:
@@ -35,4 +37,4 @@ Install Rust 1.98 or later and the Xcode Command Line Tools, then run this from 
 ./packaging/bundle.sh
 ```
 
-The first build also downloads Zig and Ghostty, so give it a few minutes. You'll find the app and a disk image in `dist/`.
+The first build also downloads Zig, Ghostty, and Sparkle, so give it a few minutes. You'll find the app and a disk image in `dist/`.

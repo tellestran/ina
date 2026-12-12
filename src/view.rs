@@ -7,6 +7,7 @@ use rune_kit::{Markdown, ScrollBar, Tree, TreeItem};
 
 use crate::app::{App, EditorTab, SidebarTab};
 use crate::doc::{self, Doc, MAX_COLUMNS, Mark};
+use crate::file_icons::file_icon;
 use crate::lsp;
 use crate::review::{Against, Kind, Review};
 use crate::settings;
@@ -70,7 +71,12 @@ pub fn view(a: &App, cx: &mut Cx<App>) -> El {
     // Always through `root`: with another element at the top everything under it would remount.
     // Before the focused element, so Tab and the like can be shortcuts anywhere.
     let palette = a.palette.as_ref().map(|p| crate::palette::view(a, th, p));
-    rune_kit::root(root, palette.into_iter().chain(card))
+    let mut layers: Vec<_> = palette.into_iter().chain(card).collect();
+    if let Some(update) = &a.update {
+        crate::updates::dialog(th, update, &mut layers);
+    }
+    if let Some(request) = &a.switching { crate::switching::dialog(th, request, &mut layers); }
+    rune_kit::root(root, layers)
         .on_drop_files(|a: &mut App, paths, _: &mut Tx| a.dropped(paths)).on_key_preview(|a: &mut App, ev, tx: &mut Tx| a.key(ev, tx))
 }
 
@@ -108,7 +114,7 @@ fn sidebar(a: &App, th: &Theme) -> El {
         let (fold, drag, close) = (main.clone(), main.clone(), main.clone());
         let head = ui::item(th, false, ui::ROW).key(format!("project:{}", main.display())).role("button").label(name.clone())
             .help(format!("{}\nDrag to reorder", main.display()))
-            .on_press_tx(move |a: &mut App, tx: &mut Tx| {
+            .on_press(move |a: &mut App, tx: &mut Tx| {
                 tx.instant();
                 match a.saved.folded.iter().position(|p| *p == fold) {
                     Some(i) => { a.saved.folded.remove(i); }
@@ -159,7 +165,7 @@ fn sidebar(a: &App, th: &Theme) -> El {
     let trees = trees.h(worktrees_height(a)).scroll(ScrollSpec::default());
     let n = a.ws().map_or(0, |w| w.changes.files.len());
     let seg = |t: SidebarTab, key: &'static str, label: &str, n: Option<usize>| -> (&'static str, String, Option<usize>, bool, ui::Press) {
-        (key, label.into(), n, a.tab == t, Box::new(move |a, tx| if t == SidebarTab::Search { a.open_search(tx) } else { a.tab = t }))
+        (key, label.into(), n, a.tab == t, Box::new(move |a, tx| if t == SidebarTab::Search { a.open_search(tx) } else { a.show(t) }))
     };
     let tabs = col().w_full().px(ui::M).py(ui::M).child(ui::counted_segments(th, vec![
         seg(SidebarTab::Files, "tab-files", "Files", None),
@@ -225,7 +231,7 @@ fn worktree(th: &Theme, keys: &settings::keymap::Keymap, w: &Workspace, number: 
     let root = w.root().clone();
     let label = if w.changes.branch.is_empty() || w.changes.branch.starts_with('(') { w.tree.label.clone() } else { w.changes.branch.clone() };
     let mut e = ui::item(th, on, ui::ROW).key(format!("worktree:{}", root.display())).role("button").label(label.clone()).help(root.display().to_string())
-        .on_press_tx(move |a: &mut App, tx| {
+        .on_press(move |a: &mut App, tx: &mut Tx| {
             tx.instant();
             if let Some(i) = a.spaces.iter().position(|w| *w.root() == root) {
                 a.activate(i);
@@ -246,20 +252,6 @@ fn worktree(th: &Theme, keys: &settings::keymap::Keymap, w: &Workspace, number: 
         e = e.child(ui::note(th, key));
     }
     e
-}
-
-/// A file's colour, by what it holds, from the theme's own.
-pub fn file_color(th: &Theme, name: &str) -> rune::Color {
-    let kind = match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "ts" | "tsx" | "mts" | "cts" | "go" | "c" | "h" | "cpp" | "py" | "css" | "scss" => Syntax::Function,
-        "js" | "jsx" | "mjs" | "cjs" | "json" | "json5" | "jsonc" => Syntax::Attribute,
-        "rs" | "html" | "svelte" | "vue" | "swift" | "rb" | "java" | "kt" => Syntax::Number,
-        "md" | "mdx" | "txt" | "toml" | "yaml" | "yml" | "ini" => Syntax::Type,
-        "sh" | "zsh" | "bash" | "fish" | "sql" | "csv" => Syntax::String,
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "icns" | "pdf" | "mp4" => Syntax::Keyword,
-        _ => return th.kit.c.icon_muted,
-    };
-    th.syntax.color(kind)
 }
 
 fn files(a: &App, th: &Theme) -> El {
@@ -293,7 +285,7 @@ fn files(a: &App, th: &Theme) -> El {
     .row(move |n, r| {
         let mut item = TreeItem::new(n.name.clone());
         if !n.dir {
-            item = item.icon(rune_kit::file_icon(&n.name)).icon_color(file_color(&t, &n.name));
+            item = item.icon(file_icon(&n.name, t.kit.dark)).icon_color(t.kit.c.icon_muted);
         }
         match changes.get(r.id) {
             Some(&s) => {
@@ -424,14 +416,14 @@ fn section_heading(t: &Theme, w: &Workspace, staged: bool) -> El {
     row().w_full().h(ui::ROW).pl(ui::M + ui::M).pr(ui::M).gap(ui::M).center_y()
         .child(ui::heading(t, label).grow(1.0).min_w(0.0))
         .child(ui::note(t, n.to_string()))
-        .child(all)
+        .child(all.size(ui::ROW, ui::ROW))
 }
 
 /// A folder in the changes or a search's results; pressing it opens or closes it.
 fn folder(t: &Theme, key: String, id: &str, name: &str, depth: u16, open: bool, color: rune::Color, toggle: fn(&mut App, &str)) -> El {
     let id = id.to_owned();
     let e = ui::item(t, false, ui::ROW).key(key).role("button").label(name.to_owned()).pl(ui::M + f32::from(depth) * ui::INDENT)
-        .on_press_tx(move |a: &mut App, tx: &mut Tx| { tx.instant(); toggle(a, &id) })
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); toggle(a, &id) })
         .child(ui::lead(icon(if open { &CHEVRON_DOWN } else { &CHEVRON }, 10.0).color(t.kit.c.icon_faint)))
         .child(text(name.to_owned()).font(t.kit.ty.ui_compact).color(color).grow(1.0).min_w(0.0).truncate());
     row().w_full().px(ui::M).child(e.grow(1.0).min_w(0.0))
@@ -444,7 +436,7 @@ fn move_button(t: &Theme, staged: bool, path: &str) -> El {
         button(t, format!("unstage:{path}"), &MINUS, "Unstage changes", move |a, _| a.stage(paths.clone(), false))
     } else {
         button(t, format!("stage:{path}"), &PLUS, "Stage changes", move |a, _| a.stage(paths.clone(), true))
-    }
+    }.size(ui::ROW, ui::ROW)
 }
 
 fn change(a: &App, t: &Theme, w: &Workspace, staged: bool, i: usize) -> El {
@@ -458,7 +450,7 @@ fn change(a: &App, t: &Theme, w: &Workspace, staged: bool, i: usize) -> El {
                 |a, id| { let tree = a.cfg.changes_tree; if let Some(w) = a.ws_mut() { w.changes_shown.toggle(id); w.show_changes(tree); } }
             };
             let key = format!("{}dir:{id}", if staged { "staged:" } else { "" });
-            return folder(t, key, id, name, *depth, *open, c, toggle).center_y().pr(ui::M).child(move_button(t, staged, id));
+            return folder(t, key, id, name, *depth, *open, c, toggle).center_y().gap(ui::S).child(move_button(t, staged, id));
         }
         _ => return el(),
     };
@@ -468,22 +460,22 @@ fn change(a: &App, t: &Theme, w: &Workspace, staged: bool, i: usize) -> El {
     let dir = if a.cfg.changes_tree { "" } else { dir };
     let on = a.doc().is_some_and(|d| d.rel == *path);
     let (c, p, kept, menu) = (t.status_color(s), path.clone(), path.clone(), path.clone());
-    let e = ui::item(t, on, ui::ROW).role("button").label(path.clone()).pl(ui::M + f32::from(depth) * ui::INDENT)
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); a.open(&p, true, true) })
+    let e = ui::item(t, on, ui::ROW).key(format!("change:{staged}:{path}")).role("button").label(path.clone()).pl(ui::M + f32::from(depth) * ui::INDENT)
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.open(&p, true, true) })
         // Twice keeps it, as in the files.
-        .on_double_press_tx(move |a: &mut App, tx| { tx.instant(); a.open(&kept, false, true) })
+        .on_double_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.open(&kept, false, true) })
         .on_secondary_press(move |a: &mut App, at, tx: &mut Tx| a.path_menu(&menu, at, tx))
-        .child(icon(rune_kit::file_icon(name), ui::ICON).color(file_color(t, name)))
+        .child(icon(file_icon(name, t.kit.dark), ui::ICON).color(t.kit.c.icon_muted))
         .child(text(name).font(t.kit.ty.ui_compact).color(c).truncate())
         .child(text(dir).font(t.kit.ty.small).color(t.kit.c.text_faint).grow(1.0).min_w(0.0).truncate())
         .child(text(s.letter()).font(t.kit.ty.small_medium).color(c));
-    row().w_full().px(ui::M).center_y().child(e.grow(1.0).min_w(0.0)).child(move_button(t, staged, path))
+    row().w_full().px(ui::M).center_y().gap(ui::S).child(e.grow(1.0).min_w(0.0)).child(move_button(t, staged, path))
 }
 
 /// Over the commits, set apart from the changes; pressing it shows or hides them.
 fn commits_heading(t: &Theme, open: bool, n: usize) -> El {
     let e = ui::item(t, false, ui::ROW).key("commits").role("button").label("Commits")
-        .on_press_tx(|a: &mut App, tx: &mut Tx| { tx.instant(); a.saved.commits = !a.saved.commits; a.save() })
+        .on_press(|a: &mut App, tx: &mut Tx| { tx.instant(); a.saved.commits = !a.saved.commits; a.save() })
         .child(ui::lead(icon(if open { &CHEVRON_DOWN } else { &CHEVRON }, 10.0).color(t.kit.c.icon_faint)))
         .child(ui::heading(t, "Commits").grow(1.0))
         .child(ui::note(t, n.to_string()));
@@ -499,7 +491,7 @@ fn commit(a: &App, t: &Theme, w: &Workspace, i: usize) -> El {
     // What isn't on the upstream yet stands out.
     let ahead = (i as u32) < w.changes.ahead_behind.0;
     row().w_full().px(ui::M).child(e
-        .on_press_tx(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.open_review(what.clone(), tx) })
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.open_review(what.clone(), tx) })
         .child(ui::lead(ui::dot(if ahead { t.accent } else { t.kit.c.icon_faint })))
         .child(text(c.subject.clone()).font(t.kit.ty.ui_compact).color(t.sidebar_fg).grow(1.0).min_w(0.0).truncate())
         .child(ui::note(t, c.when.replace(" ago", "")).nowrap()))
@@ -548,7 +540,7 @@ fn found(a: &App, th: &Theme) -> El {
                     let name = path.rsplit('/').next().unwrap_or(path);
                     let dir = if a.cfg.search_tree { "" } else { path[..path.len() - name.len()].trim_end_matches('/') };
                     row().w_full().px(ui::M).child(row().w_full().h(ui::ROW).pl(indent(*depth)).pr(ui::M).gap(ui::M).center_y()
-                        .child(icon(rune_kit::file_icon(name), ui::ICON).color(file_color(&t, name)))
+                        .child(icon(file_icon(name, t.kit.dark), ui::ICON).color(t.kit.c.icon_muted))
                         .child(text(name).font(k.ty.ui_compact).color(t.fg).nowrap())
                         .child(text(dir).font(k.ty.small).color(k.c.text_faint).grow(1.0).min_w(0.0).truncate()))
                 }
@@ -561,7 +553,7 @@ fn found(a: &App, th: &Theme) -> El {
                     let mut mono = k.ty.mono;
                     mono.family = a.mono;
                     row().w_full().px(ui::M).child(ui::item(&t, false, ui::CONTROL).key(format!("found:{i}")).role("button").label(format!("{}:{}", f.path, line + 1)).pl(indent(depth))
-                        .on_press_tx(move |a: &mut App, tx| { tx.instant(); a.go(&path, Some(line), true) })
+                        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.go(&path, Some(line), true) })
                         .child(row().w(34.0).justify_end().child(text((line + 1).to_string()).font(k.ty.small).color(k.c.text_faint).nowrap()))
                         .child(rich(f.text.clone(), spans).font(mono).color(t.sidebar_fg).grow(1.0).min_w(0.0).truncate()))
                 }
@@ -605,8 +597,8 @@ fn tab(th: &Theme, t: Tab, press: impl Fn(&mut App, &mut Tx) + 'static, close: i
     let mut e = row().key(t.key.clone()).role("tab").focus_selected(t.on).label(t.label).h_full().pl(ui::L).pr(ui::S).gap(ui::M).center_y().max_w(230.0)
         // The open tab is part of the pane under it; the others keep the bar's line.
         .fill(if t.on { th.tab_active } else { th.tab }).border_sides([0.0, 1.0, if t.on { 0.0 } else { 1.0 }, 0.0], th.border)
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); press(a, tx) })
-        .on_middle_press(move |a: &mut App, tx| { tx.instant(); middle(a, tx) });
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); press(a, tx) })
+        .on_middle_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); middle(a, tx) });
     if t.on {
         e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(2.0).fill(th.accent).inert());
     }
@@ -624,10 +616,10 @@ fn tabs(a: &App, th: &Theme, inset: f32) -> El {
             let on = i == w.doc && a.editor_tab == EditorTab::File;
             let color = w.status(&d.rel, false).map_or(if on { th.fg } else { th.tab_fg }, |s| th.status_color(s));
             let dot = d.diagnostics.iter().any(|x| x.error).then_some(th.error).or(d.edit.dirty().then_some(th.fg));
-            inner = inner.child(tab(th, Tab { key: format!("doc:{}", d.rel), label: d.name(), icon: Some((rune_kit::file_icon(d.name()), file_color(th, d.name()))), on, italic: d.preview, color, dot },
+            inner = inner.child(tab(th, Tab { key: format!("doc:{}", d.rel), label: d.name(), icon: Some((file_icon(d.name(), th.kit.dark), th.kit.c.icon_muted)), on, italic: d.preview, color, dot },
                 move |a, _| a.select_doc(i), move |a, tx| a.ask_close_doc(i, tx))
                 // Twice keeps a preview, so the next file opens beside it.
-                .on_double_press_tx(move |a: &mut App, tx: &mut Tx| {
+                .on_double_press(move |a: &mut App, tx: &mut Tx| {
                     tx.instant();
                     if let Some(d) = a.ws_mut().and_then(|w| w.docs.get_mut(i)) {
                         d.preview = false;
@@ -733,9 +725,9 @@ fn branch_picker(th: &Theme, key: &'static str, label: String, about: &str, open
     let k = &th.kit;
     row().key(key).role("button").label(label.clone()).help(about.to_owned()).h(ui::CONTROL).px(ui::M).gap(ui::S).radius(ui::INNER).center_y()
         .min_w(0.0).shrink().border(1.0, ui::edge(th)).hover_fill(th.hover)
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); open(a, tx) })
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); open(a, tx) })
         .child(icon(&BRANCH, ui::ICON_SMALL).color(k.c.icon_faint))
-        .child(text(label).font(k.ty.small_medium).color(th.fg).min_w(0.0).truncate())
+        .child(text(label).font(k.ty.ui_medium).color(th.fg).min_w(0.0).truncate())
         .child(icon(&CHEVRON_DOWN, 10.0).color(k.c.icon_faint))
 }
 
@@ -805,7 +797,7 @@ fn welcome(a: &App, th: &Theme) -> El {
     let mut keys = col().w(300.0);
     for &(what, action) in list {
         keys = keys.child(ui::item(th, false, ui::ROW_LARGE).key(format!("welcome:{what}")).role("button").label(what)
-            .on_press_tx(move |a: &mut App, tx| { tx.instant(); a.perform(action, tx); })
+            .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.perform(action, tx); })
             .child(text(what).font(k.ty.ui_compact).color(k.c.text_muted).grow(1.0)).child(ui::keycaps(th, a.keys.first(action))));
     }
     // The keys matter more than the mark: it goes when there isn't room for both.
@@ -929,7 +921,7 @@ fn code(a: &App, th: &Theme, d: &Doc, c: &doc::Loaded) -> El {
         .on_scroll_offset(move |p| { scroll.set(p.offset); height.set(p.viewport[1]); })
         .role("textbox").label(d.rel.clone()).focusable(true).no_focus_ring().cursor(Cursor::Text)
         .on_key(|a: &mut App, ev, tx: &mut Tx| a.code_key(ev, tx))
-        .on_focus_change(|a: &mut App, on: bool, _: &mut Tx| a.code_focused = on)
+        .on_focus_change(|a: &mut App, on: bool, _: &mut Tx| { a.code_focused = on; a.follow |= on; })
         .child(rows);
     let view = if diff { view } else { view.on_drag(|a: &mut App, g: &mut Drag, tx: &mut Tx| a.code_drag(g, tx)) }.scroll_bars_xy(&th.kit);
     // The whole file's changes, problems and matches, along the edge.
@@ -1022,7 +1014,7 @@ fn line(a: &App, t: &Theme, i: usize, part: std::ops::Range<usize>, font: TextSt
         let mut e = row().absolute(20.0, 0.0).w(170.0).h(lh).center_y().child(text(said.clone()).font(t.kit.ty.small).color(t.kit.c.text_faint).truncate());
         if let Some(id) = id.clone() {
             let said = said.clone();
-            e = e.cursor(Cursor::Pointer).on_press_tx(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.open_review(Against::Commit(id.clone(), said.clone()), tx) });
+            e = e.cursor(Cursor::Pointer).on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); a.open_review(Against::Commit(id.clone(), said.clone()), tx) });
         }
         number = number.child(e);
     }
@@ -1297,12 +1289,16 @@ fn status(a: &App, th: &Theme) -> El {
     let mut bar = row().key("status").w_full().h(26.0).px(ui::L).gap(ui::L).center_y().fill(th.status).border_sides([1.0, 0.0, 0.0, 0.0], th.border);
     if let Some(w) = a.ws() {
         let branch = if w.changes.branch.is_empty() { w.tree.label.clone() } else { w.changes.branch.clone() };
-        bar = bar.child(row().gap(ui::S).center_y().child(icon(&BRANCH, ui::ICON_SMALL).color(th.status_fg)).child(say(branch, th.status_fg)));
+        bar = bar.child(row().key("switch-branch").role("button").label(format!("Switch branch ({branch})")).help("Switch branch")
+            .h(22.0).px(ui::S).gap(ui::S).center_y().radius(ui::ROUND).hover_fill(th.hover).cursor(Cursor::Pointer)
+            .on_press(|a: &mut App, tx: &mut Tx| a.open_switcher(tx))
+            .child(icon(&BRANCH, ui::ICON_SMALL).color(th.status_fg))
+            .child(text(branch).font(f).color(th.status_fg).max_w(220.0).truncate()));
         let (ahead, behind) = w.changes.ahead_behind;
         if !w.changes.branch.is_empty() && w.changes.branch != "(detached)" {
             let sync = |key: &'static str, label: String, what: &'static str, f: fn(&mut App)| row().key(key).role("button").label(what).help(what)
                 .px(ui::S).h(22.0).center().radius(ui::ROUND).hover_fill(th.hover).cursor(Cursor::Pointer)
-                .on_press_tx(move |a: &mut App, _| f(a))
+                .on_press(move |a: &mut App| f(a))
                 .child(say(label, th.status_fg));
             if w.changes.upstream.is_some() {
                 bar = bar.child(sync("pull-origin", format!("↓{behind}"), "Pull from origin", App::pull_branch))

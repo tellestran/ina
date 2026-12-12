@@ -28,9 +28,13 @@ use crate::settings::view::Settings;
 use crate::terminal::{self, Terminal};
 use crate::theme::{self, Theme};
 use crate::plugins;
+use crate::updates::{self, Update};
 use crate::workspace::{self, Listing, Need, Server, ServerState, TabRef, Workspace};
 
 pub enum Msg {
+    Switched(git::SwitchResult),
+    LocalBranches { root: PathBuf, result: Result<Vec<String>, String> },
+    TreePath { root: PathBuf, rel: String, listing: Listing },
     Project { root: PathBuf, trees: Vec<Worktree>, activate: Option<PathBuf> },
     /// What a scan looked at again, as its [`Need`] asked.
     Scanned { root: PathBuf, listing: Option<Listing>, changes: Option<Changes>, commits: Option<Vec<git::Commit>>, trees: Option<Vec<Worktree>> },
@@ -47,6 +51,7 @@ pub enum Msg {
     StageFinished { root: PathBuf, stage: bool, result: Result<(), String> },
     Disk(Vec<PathBuf>),
     Note(String),
+    UpdateChecked(Update),
     Reviewed { seq: u64, patch: Box<Patch> },
     ReviewWritten { root: PathBuf, kind: Kind, path: PathBuf, error: Option<String> },
     Files { root: PathBuf, files: Vec<String> },
@@ -181,6 +186,10 @@ pub struct App {
     pub tab: SidebarTab,
     pub hover: Option<Hover>,
     pub note: Option<(String, f64)>,
+    pub switching: Option<crate::switching::Switch>,
+    pub update: Option<Update>,
+    checking_update: bool,
+    sparkle: Option<updates::Sparkle>,
     pub scale: f32,
     /// The terminal the keyboard is in.
     pub term_focused: Option<u64>,
@@ -245,8 +254,8 @@ pub struct App {
     pub blame: bool,
     /// The file whose lines are being looked up.
     blaming: Option<PathBuf>,
-    /// A file to show in the tree.
-    pub follow: Option<String>,
+    /// Reveal the current file once the Files panel is visible and listed.
+    pub follow: bool,
     /// A project being dragged in the sidebar, and how far, once past a click.
     pub lift: Option<(PathBuf, f32)>,
     /// A modifier is down, as of the last key or change of modifiers.
@@ -272,11 +281,13 @@ impl App {
         App {
             mono: family(&cfg.font_family), cfg, saved: config::load_state(), theme: Rc::new(theme), preview: None, link: None, look: 1, spaces: Vec::new(), active: 0,
             tab: SidebarTab::Files, hover: None, note: None, scale: 2.0, term_focused: None, pane: None, confirm: None, waker: None, send, recv, watcher: None,
+            switching: None, update: None, checking_update: false,
+            sparkle: None,
             watched: Vec::new(), dirty: None, dirty_paths: Vec::new(), dirty_config: false, loads: LoadQueue::default(), next: 1, clock: 0.0, screen: Vec::new(), generation: 0,
             available, on: BTreeSet::new(), registry: Registry::default(), missing: BTreeMap::new(), shell: ShellCommand::default(), checked: 0, file, keys, settings: None, palette: None, find: None, search: Search::default(), history: History::default(), asked: None, pointer: None, careted: None, take_caret: false, code_focused: false,
             detached_diff: rune_kit::diff::DiffState::new(Vec::new()),
             detached_edit: rune::TextEdit::new(""),
-            editor_tab: EditorTab::File, tab_shown: (0, EditorTab::File, 0, 0), zoom: 0.0, split: false, welcome_height: 0.0, blame: false, blaming: None, follow: None, lift: None,
+            editor_tab: EditorTab::File, tab_shown: (0, EditorTab::File, 0, 0), zoom: 0.0, split: false, welcome_height: 0.0, blame: false, blaming: None, follow: false, lift: None,
             held: false, cycling: None, save_frame: None,
         }
     }
@@ -333,6 +344,17 @@ impl App {
                 w();
             }
         });
+    }
+
+    pub fn check_for_updates(&mut self) {
+        if updates::Sparkle::check(&mut self.sparkle) {
+            return;
+        }
+        self.update = Some(Update::Checking);
+        if !self.checking_update {
+            self.checking_update = true;
+            self.task(|| Msg::UpdateChecked(updates::check()));
+        }
     }
 
     fn tools(&self, plugin: Option<&str>) -> Vec<(&'static str, Arc<dyn Tool>)> {
@@ -903,6 +925,7 @@ impl App {
     }
 
     fn load_current(&mut self) {
+        self.follow = true;
         if let Some(d) = self.ws().and_then(Workspace::current)
             && d.content.is_none()
         {
@@ -1056,6 +1079,7 @@ impl App {
     pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
         tx.instant();
         self.saved.sidebar = !self.saved.sidebar;
+        self.follow = true;
         self.save();
     }
 
@@ -1306,12 +1330,25 @@ impl App {
         changed |= self.ask_hover();
         changed |= self.leave_hover(tx);
         changed |= self.poll_search(clock, tx);
-        if let Some(rel) = self.follow.take()
-            && self.tab == SidebarTab::Files
-            && let Some(w) = self.ws_mut()
+        if self.follow && self.saved.sidebar && self.tab == SidebarTab::Files
+            && self.ws().is_some_and(|w| w.listed)
         {
-            w.follow(&rel, tx);
-            changed = true;
+            self.follow = false;
+            if let Some(rel) = self.doc().map(|d| d.rel.clone()).filter(|r| !r.starts_with('/'))
+                && let Some(w) = self.ws_mut()
+            {
+                if w.files.contains(&rel) {
+                    w.follow(&rel, &Listing::new(), tx);
+                    changed = true;
+                } else {
+                    // A palette or restored tab may be several unopened folders deep.
+                    let root = w.root().clone();
+                    self.task(move || {
+                        let listing = workspace::ancestors(&root, &rel);
+                        Msg::TreePath { root, rel, listing }
+                    });
+                }
+            }
         }
         let mode = if self.split { DiffMode::Split } else { DiffMode::Unified };
         for d in self.ws_mut().into_iter().flat_map(|w| &mut w.reviews).filter_map(|r| r.diff.as_mut()) {
@@ -1371,6 +1408,7 @@ impl App {
     fn take(&mut self, m: Msg, tx: &mut Tx) -> bool {
         tx.instant();
         match m {
+            Msg::LocalBranches { root, result } => return self.receive_branches(root, result),
             Msg::GitFinished { root, what, message, result } => {
                 if let Some(i) = self.spaces.iter().position(|w| *w.root() == root) {
                     let w = &mut self.spaces[i];
@@ -1387,6 +1425,13 @@ impl App {
                 if let Some(i) = self.spaces.iter().position(|w| *w.root() == root) { self.scan(i); }
             }
             Msg::Note(s) => self.say(s),
+            Msg::UpdateChecked(update) => {
+                self.checking_update = false;
+                if self.update.is_none() {
+                    return false;
+                }
+                self.update = Some(update);
+            }
             Msg::Fs { root, result } => self.fs_done(&root, result),
             Msg::Missing(check, found) => {
                 if check != self.checked {
@@ -1451,6 +1496,15 @@ impl App {
                     self.activate(i);
                 }
             }
+            Msg::TreePath { root, rel, listing } => {
+                if !self.saved.sidebar || self.tab != SidebarTab::Files
+                    || !self.doc().is_some_and(|d| d.rel == rel)
+                {
+                    return false;
+                }
+                let Some(w) = self.ws_mut().filter(|w| *w.root() == root) else { return false };
+                w.follow(&rel, &listing, tx);
+            }
             Msg::Scanned { root, listing, changes, commits, trees } => {
                 let Some(i) = self.spaces.iter().position(|w| *w.root() == root) else { return false };
                 let w = &mut self.spaces[i];
@@ -1468,7 +1522,12 @@ impl App {
                     w.commits = commits;
                 }
                 if let Some(listing) = listing {
+                    // A new file can receive focus before the watcher lists it.
+                    let current = w.current().map(|d| d.rel.clone()).filter(|rel| !w.files.contains(rel));
                     w.relist(&listing);
+                    if i == self.active && current.is_some_and(|rel| w.files.contains(&rel)) {
+                        self.follow = true;
+                    }
                 }
                 if let Some(trees) = trees {
                     let main = w.tree.main.clone();
@@ -1517,7 +1576,12 @@ impl App {
                 }
                 return false;
             }
-            Msg::Saved { path, text, result } => self.saved_doc(&path, text, result),
+            Msg::Switched(result) => self.switched(result),
+            Msg::Saved { path, text, result } => {
+                let ok = matches!(result, Ok(None));
+                self.saved_doc(&path, text, result);
+                self.switch_after_save(&path, ok);
+            }
             Msg::Coloured { path, version, tokens, hunks, widest } => return self.coloured(&path, version, tokens, hunks, widest),
             Msg::Found { root, generation, launch, path } => return self.found(&root, generation, launch, &path),
             Msg::Lsp { root, generation, event } => {
@@ -1761,6 +1825,7 @@ impl App {
 
     /// Every key press comes here first; whether it ran something.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.switching.is_some() { return false }
         self.held = ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo;
         if matches!(ev.key, rune::Key::Modifier { .. }) {
             return false;
@@ -1807,6 +1872,7 @@ impl App {
         }
         match action {
             Action::Settings => self.open_settings(tx),
+            Action::CheckForUpdates => self.check_for_updates(),
             Action::SaveSettings => {
                 self.save_settings();
             }
@@ -1928,6 +1994,7 @@ impl App {
 
     pub fn show(&mut self, t: SidebarTab) {
         self.tab = t;
+        self.follow = true;
         self.saved.sidebar = true;
         self.save();
     }
@@ -1971,17 +2038,33 @@ fn word(d: Option<&Doc>, line: usize, b: usize) -> usize {
 fn family(name: &str) -> rune::Family {
     use std::collections::HashSet;
     thread_local!(static NAMES: std::cell::RefCell<HashSet<&'static str>> = Default::default());
-    if name.trim().is_empty() {
+    let name = name.trim_matches(|c: char| c.is_whitespace() || c == ',');
+    if name.is_empty() || name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("ui-monospace") {
         return rune::Family::SystemMono;
     }
+    // Rune parses Named as a CSS list only when it contains a comma. Its
+    // implicit fallback is sans, so put a macOS fixed-pitch face before it.
+    let stack = format!("{name}, Menlo, monospace");
     NAMES.with_borrow_mut(|n| {
-        let s = n.get(name).copied().unwrap_or_else(|| {
-            let s: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        let s = n.get(stack.as_str()).copied().unwrap_or_else(|| {
+            let s: &'static str = Box::leak(stack.into_boxed_str());
             n.insert(s);
             s
         });
         rune::Family::Named(s)
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn missing_fonts_fall_back_to_fixed_width_text() {
+    let width = |list, text| rune::text::advance(text, rune::TextStyle::new(16.0, 400.0).family(family(list)));
+    for list in ["'Ina Missing Font', 'Monaco'", "Ina Missing Font"] {
+        let narrow = width(list, "iiii");
+        assert!(narrow > 0.0 && (narrow - width(list, "WWWW")).abs() < 0.01);
+    }
+    assert_eq!(width("'Ina Missing Font', 'Monaco'", "0123"), width("Monaco", "0123"));
+    assert_eq!(width("Ina Missing Font", "0123"), width("Menlo", "0123"));
 }
 
 #[cfg(test)]

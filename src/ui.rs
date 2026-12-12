@@ -2,7 +2,7 @@
 //!
 //! Everything here is made afresh for each view, so it is plain elements and no state.
 
-use rune::{Chord, Color, El, Icon, KeyPlatform, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{Chord, Color, El, Icon, KeyPlatform, ScrollSpec, Span, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 use rune_kit::ScrollBar;
 
 use crate::app::App;
@@ -42,23 +42,23 @@ pub const PAGE: f32 = 780.0;
 /// What is pressed: an icon.
 pub fn icon_button(th: &Theme, key: String, i: &'static Icon, what: &str, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     row().key(key).role("button").label(what).help(what).size(CONTROL, CONTROL).radius(ROUND).center().hover_fill(th.hover)
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); f(a, tx) })
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); f(a, tx) })
         .child(icon(i, ICON).color(th.kit.c.text_muted))
 }
 
 /// What is pressed: a word. `on` is for one that is a choice, or that waits to be pressed again.
 pub fn button(th: &Theme, key: String, label: &str, on: bool, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let e = row().key(key).role("button").label(label).h(CONTROL).px(M).radius(ROUND).center().hover_fill(if on { th.sidebar_selected } else { th.hover })
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); f(a, tx) })
-        .child(text(label).font(th.kit.ty.small_medium).color(if on { th.fg } else { th.kit.c.text_muted }).nowrap());
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); f(a, tx) })
+        .child(text(label).font(th.kit.ty.ui_medium).color(if on { th.fg } else { th.kit.c.text_muted }).nowrap());
     if on { e.fill(th.sidebar_selected) } else { e }
 }
 
 /// A button that is the thing to do where it is.
 pub fn action(th: &Theme, key: &'static str, label: &'static str, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     row().key(key).role("button").label(label).h(ROW).px(M).min_w(0.0).radius(ROUND).center().border(1.0, edge(th)).fill(th.fg.alpha(0.03)).hover_fill(th.hover)
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); f(a, tx) })
-        .child(text(label).font(th.kit.ty.small_medium).color(th.fg).min_w(0.0).truncate())
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); f(a, tx) })
+        .child(text(label).font(th.kit.ty.ui_medium).color(th.fg).min_w(0.0).truncate())
 }
 
 pub type Press = Box<dyn Fn(&mut App, &mut Tx)>;
@@ -68,15 +68,20 @@ pub fn segments(th: &Theme, items: Vec<(&'static str, String, bool, Press)>) -> 
     counted_segments(th, items.into_iter().map(|(key, label, on, f)| (key, label, None, on, f)).collect())
 }
 
-/// The same, each with a count beside its name, smaller so that it fits.
+/// Keep each count on the label's baseline and center the whole phrase as one run.
 pub fn counted_segments(th: &Theme, items: Vec<(&'static str, String, Option<usize>, bool, Press)>) -> El {
     row().h(ROW).px(XS).center_y().gap(XS).radius(ROUND).fill(th.fg.alpha(0.05)).children(items.into_iter().map(|(key, label, n, on, f)| {
-        let name = match n { Some(n) => format!("{label} {n}"), None => label.clone() };
-        let e = row().key(key).role("tab").label(name).focus_selected(on).h(CONTROL).px(M).gap(S).radius(INNER).center().grow(1.0)
+        let (name, caption) = if let Some(n) = n {
+            let name = format!("{label} {n}");
+            let count = Span::new(label.len() + 1, name.len()).color(th.kit.c.text_faint).weight(400.0);
+            (name.clone(), rich(name, vec![count]))
+        } else {
+            (label.clone(), text(label))
+        };
+        let e = row().key(key).role("tab").label(name).focus_selected(on).h(CONTROL).px(M).radius(INNER).center().grow(1.0)
             .hover_fill(if on { th.sidebar_selected } else { th.hover })
-            .on_press_tx(move |a: &mut App, tx| { tx.instant(); f(a, tx) })
-            .child(text(label).font(th.kit.ty.small_medium).color(if on { th.fg } else { th.kit.c.text_muted }).nowrap())
-            .children(n.map(|n| text(n.to_string()).font(th.kit.ty.small).color(th.kit.c.text_faint).nowrap()));
+            .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); f(a, tx) })
+            .child(caption.font(th.kit.ty.ui_medium).color(if on { th.fg } else { th.kit.c.text_muted }).nowrap());
         if on { e.fill(th.sidebar_selected) } else { e }
     }))
 }

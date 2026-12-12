@@ -247,6 +247,9 @@ fn parse(name: &str, v: Value, path: Option<&Path>) -> Result<Theme, String> {
     let solid = |c: Color, over: Color| Color { a: 1.0, ..over.mix(Color { a: 1.0, ..c }, c.a) };
 
     let mut kit = Kit::from_palette(PaletteSeed { bg, fg, accent: solid(accent, bg) });
+    // UI labels use the kit's 13px UI family. Keep secondary text one step below.
+    kit.ty.small = kit.ty.text_xsmall.lh(16.0);
+    kit.ty.small_medium = kit.ty.text_xsmall_medium.lh(16.0);
     let sidebar = solid(or(&["sideBar.background"], kit.c.layer_01), bg);
     let border = or(&["sideBar.border", "panel.border", "editorGroup.border"], kit.c.border_muted);
     kit.c.border_focus = solid(or(&["focusBorder"], accent), bg);

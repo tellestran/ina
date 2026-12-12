@@ -1405,9 +1405,14 @@ impl App {
     }
 
     pub fn save_doc(&mut self) {
-        let Some(d) = self.ws_mut().and_then(Workspace::current_mut) else { return };
-        let (path, confirmed) = (d.path.clone(), d.edit.warned.take());
-        self.write_doc(&path, confirmed);
+        if let Some(i) = self.ws().map(|w| w.doc) { self.save_tab(i, true); }
+    }
+
+    // Only a direct save can confirm overwriting a previous disk conflict.
+    pub fn save_tab(&mut self, i: usize, direct: bool) -> bool {
+        let Some(d) = self.ws_mut().and_then(|w| w.docs.get_mut(i)) else { return false };
+        let (path, confirmed) = (d.path.clone(), if direct { d.edit.warned.take() } else { None });
+        self.write_doc(&path, confirmed)
     }
 
     /// Saves, with auto save on, the open files that `which` picks. Never over a change on disk:
@@ -1455,14 +1460,14 @@ impl App {
         }
     }
 
-    fn write_doc(&mut self, path: &Path, confirmed: Option<Disk>) {
-        let Some(d) = self.spaces.iter_mut().flat_map(|w| &mut w.docs).find(|d| d.path == path) else { return };
+    fn write_doc(&mut self, path: &Path, confirmed: Option<Disk>) -> bool {
+        let Some(d) = self.spaces.iter_mut().flat_map(|w| &mut w.docs).find(|d| d.path == path) else { return false };
         if !d.edit.dirty() || d.edit.saving {
-            return;
+            return false;
         }
         d.edit.autosave = None;
-        let Some(text) = d.content.as_ref().filter(|c| c.editable()).map(|c| c.text.clone()) else { return };
-        let Some(was) = d.edit.disk.clone() else { return };
+        let Some(text) = d.content.as_ref().filter(|c| c.editable()).map(|c| c.text.clone()) else { return false };
+        let Some(was) = d.edit.disk.clone() else { return false };
         d.edit.saving = true;
         d.edit.broken = true;
         let path = d.path.clone();
@@ -1470,6 +1475,7 @@ impl App {
             let result = save::write(&path, &text, &was, confirmed);
             Msg::Saved { path, text, result }
         });
+        true
     }
 
     pub fn saved_doc(&mut self, path: &Path, text: Arc<String>, result: SaveResult) {

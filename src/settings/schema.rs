@@ -58,7 +58,7 @@ pub struct Schema {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub theme: String,
-    /// Empty is the system's.
+    /// Ordered CSS font families for code and the terminal. Empty uses system monospace.
     pub font_family: String,
     pub font_size: f32,
     pub wrap_column: usize,
@@ -107,7 +107,7 @@ impl Schema {
             sections: vec![
                 Section { id: "appearance", title: "Appearance", help: "A theme is a built-in one or the name of a VS Code theme's file in themes/", options: vec![
                     opt("appearance.theme", "Theme", Kind::Theme, json!("Ina Ink")),
-                    Opt { about: "Empty is the system's", ..opt("appearance.font_family", "Code font", Kind::Text, json!("")) },
+                    Opt { about: "Editor and terminal. Separate names with commas, preferred font first. Leave blank for system monospace.", ..opt("appearance.font_family", "Monospace font family", Kind::Text, json!("")) },
                     opt("appearance.font_size", "Code size", FONT, json!(13)),
                 ] },
                 Section { id: "editor", title: "Editor", help: "What typing in a file does", options: vec![

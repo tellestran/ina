@@ -7,7 +7,7 @@
 set -euo pipefail
 D=${1:?usage: sample.sh <dir>}
 rm -rf "$D"; mkdir -p "$D/wt" "$D/zd" "$D/bin"
-D=$(cd "$D" && pwd)
+D=$(cd "$D" && pwd -P)
 g() { git -c user.name=Harbour -c user.email=harbour@example.com -c init.defaultBranch=main "$@"; }
 
 mkdir -p "$D/tidewater/src/lib" "$D/tidewater/src/routes"; cd "$D/tidewater"

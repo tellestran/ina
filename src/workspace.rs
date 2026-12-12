@@ -98,6 +98,19 @@ pub fn list(root: &Path, dir: &str) -> Vec<Node> {
     out
 }
 
+/// Read only the route to a file, stopping at links and non-directory entries.
+pub fn ancestors(root: &Path, rel: &str) -> Listing {
+    let mut listing = Listing::new();
+    for (i, _) in rel.match_indices('/') {
+        let dir = &rel[..i];
+        if !std::fs::symlink_metadata(root.join(dir)).is_ok_and(|m| m.is_dir()) {
+            break;
+        }
+        listing.insert(dir.to_owned(), list(root, dir));
+    }
+    listing
+}
+
 /// The folders that show: the root and every open one still there.
 pub fn scan(root: &Path, open: &HashSet<String>) -> Listing {
     let mut out = Listing::new();
@@ -154,20 +167,22 @@ impl Workspace {
     }
 
     /// Opens the folders above a file and selects it.
-    pub fn follow(&mut self, rel: &str, tx: &mut rune::Tx) {
+    pub fn follow(&mut self, rel: &str, listing: &Listing, tx: &mut rune::Tx) {
         if !self.listed || rel.starts_with('/') {
             return;
         }
         for (i, _) in rel.match_indices('/') {
             let dir = &rel[..i];
-            if !self.files.contains(dir) {
+            if !self.files.get(dir).is_some_and(|n| n.dir) {
                 return;
             }
-            self.toggled(dir, true);
+            if !self.files.has_children(dir) {
+                self.fill(dir, listing);
+            }
+            self.open_dirs.insert(dir.to_owned());
             self.files.set_expanded(dir, true);
         }
         if self.files.contains(rel) {
-            self.files.select(rel);
             self.files.reveal(rel, tx);
         }
     }

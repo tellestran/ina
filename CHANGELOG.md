@@ -2,6 +2,21 @@
 
 Ina follows [semantic versioning](https://semver.org) while it is before 1.0: a new minor version may add features and change behaviour, a patch only fixes. Releases are tagged `v<version>`.
 
+## 0.4.0
+
+Merges the upstream project's 0.3.0 into this fork. Upstream's 0.3.0 and this fork's 0.3.0 were different releases, so this one takes the next number.
+
+### Added
+
+- **Switching branches.** Pick a branch from the palette; unsaved files are saved first and the switch stops if one can't be.
+- **File icons** in the file tree and tabs.
+- **Font fallbacks** for characters the chosen font lacks.
+- **Updates from inside the app.** Ina → Check for Updates… installs later releases (Sparkle).
+
+### Changed
+
+- Update checks and release links point at `tellestran/ina`.
+
 ## 0.3.0
 
 ### Added

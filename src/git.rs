@@ -138,6 +138,54 @@ pub fn unstage(dir: &Path, paths: &[String]) -> Result<(), String> {
     write_git(dir, &args)
 }
 
+pub fn local_branches(dir: &Path) -> Result<Vec<String>, String> {
+    let bytes = run(dir, &["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
+        .ok_or("Could not list local branches")?;
+    Ok(bytes.split(|&b| b == b'\n').filter_map(|line| std::str::from_utf8(line).ok())
+        .filter(|name| !name.is_empty()).map(str::to_owned).collect())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SwitchResult {
+    Done(bool),
+    Blocked,
+    Failed(String),
+}
+
+pub fn switch(dir: &Path, branch: &str, stash: bool) -> SwitchResult {
+    let mut stashed = false;
+    if stash {
+        let target = format!("refs/heads/{branch}");
+        if run(dir, &["show-ref", "--verify", "--quiet", &target]).is_none() {
+            return SwitchResult::Failed("The branch no longer exists".into());
+        }
+        if worktrees(dir).iter().any(|w| w.label == branch && w.path != dir) {
+            return SwitchResult::Failed(format!("{branch} is already open in another worktree"));
+        }
+        let tip = || run(dir, &["rev-parse", "--verify", "--quiet", "refs/stash"]);
+        let before = tip();
+        let label = format!("Ina before switching to {branch}");
+        let result = write_git(dir, &["stash", "push", "--include-untracked", "--message", &label]);
+        stashed = tip() != before;
+        if let Err(e) = result {
+            return SwitchResult::Failed(format!("Stash failed. Check git stash list before retrying. {e}"));
+        }
+    }
+    // Only offer a stash for checkout conflicts, never a bad ref, hook or worktree error.
+    let result = git(dir).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0")
+        .args(["switch", "--no-guess", "--", branch]).stderr(Stdio::piped()).output();
+    let error = match result {
+        Ok(out) if out.status.success() => return SwitchResult::Done(stashed),
+        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        Err(e) => e.to_string(),
+    };
+    if !stash && error.contains("would be overwritten by checkout") {
+        return SwitchResult::Blocked;
+    }
+    let note = if stashed { "Changes remain in git stash. " } else { "" };
+    SwitchResult::Failed(format!("{note}Switch failed: {error}"))
+}
+
 pub fn pull(dir: &Path) -> Result<(), String> {
     write_git(dir, &["pull", "--no-edit"])
 }
@@ -396,6 +444,37 @@ pub mod tests {
 
     pub fn sh(dir: &Path, script: &str) {
         assert!(Command::new("sh").arg("-ec").arg(script).current_dir(dir).status().unwrap().success(), "{script}");
+    }
+
+    #[test]
+    fn switching_keeps_conflicting_work_and_stays_on_the_original_branch() {
+        let d = repo("switch");
+        sh(&d, "echo base > a; git add a; git commit -qm base; git branch other; echo main > a; git commit -qam main; echo edit > a");
+        assert_eq!(local_branches(&d).unwrap(), ["main", "other"]);
+        assert_eq!(switch(&d, "other", false), SwitchResult::Blocked);
+        assert_eq!(changes(&d).branch, "main");
+        assert_eq!(std::fs::read_to_string(d.join("a")).unwrap(), "edit\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn stash_switch_preserves_index_worktree_and_untracked_files() {
+        let d = repo("stash-switch");
+        sh(&d, "echo base > a; git add a; git commit -qm base; git branch other; echo staged > a; git add a; echo edited > a; echo new > loose");
+        assert_eq!(switch(&d, "other", true), SwitchResult::Done(true));
+        assert_eq!(changes(&d).branch, "other");
+        assert!(changes(&d).files.is_empty());
+        sh(&d, "git stash apply --index; git show :a | grep -qx staged; grep -qx edited a; grep -qx new loose");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn failed_stash_does_not_switch_branches() {
+        let d = repo("stash-fail");
+        sh(&d, "echo base > a; git add a; git commit -qm base; git branch other; echo edited > a; touch .git/index.lock");
+        assert!(matches!(switch(&d, "other", true), SwitchResult::Failed(_)));
+        sh(&d, r#"test "$(git branch --show-current)" = main; grep -qx edited a"#);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

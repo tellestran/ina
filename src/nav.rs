@@ -74,9 +74,6 @@ impl App {
         self.open(rel, preview, false);
         if let Some(d) = self.ws_mut().and_then(Workspace::current_mut).filter(|d| d.rel == rel) {
             d.reveal = line;
-            let rel = rel.to_owned();
-            self.follow = Some(rel);
-            let Some(d) = self.ws_mut().and_then(Workspace::current_mut) else { return };
             d.restore &= line.is_none();
         }
     }

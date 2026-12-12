@@ -20,7 +20,7 @@ pub enum When {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    Settings, OpenProject, ChooseTheme, InstallShellCommand, RemoveShellCommand,
+    Settings, OpenProject, ChooseTheme, CheckForUpdates, InstallShellCommand, RemoveShellCommand,
     NextWorktree, PreviousWorktree, Worktree(u8),
     ToggleSidebar, ShowFiles, ShowChanges,
     NewFile, NewFolder, ToggleDiff, CloseTab, NextTab, PreviousTab, NextEditorTab, PreviousEditorTab, DismissHover,
@@ -66,6 +66,7 @@ pub static ACTIONS: &[Def] = &[
     def(A::ChooseTheme, "choose_theme", "Ina", "Choose a theme", Anywhere, &["cmd+alt+t"]),
     def(A::InstallShellCommand, "install_shell_command", "Ina", "Install the ina command in PATH", Anywhere, &[]),
     def(A::RemoveShellCommand, "remove_shell_command", "Ina", "Remove the ina command from PATH", Anywhere, &[]),
+    def(A::CheckForUpdates, "check_for_updates", "Ina", "Check for Updates", Anywhere, &[]),
     def(A::OpenProject, "open_project", "Projects and worktrees", "Open a project", Anywhere, &["cmd+o"]),
     def(A::NextWorktree, "next_worktree", "Projects and worktrees", "Next worktree", Anywhere, &[]),
     def(A::PreviousWorktree, "previous_worktree", "Projects and worktrees", "Previous worktree", Anywhere, &[]),

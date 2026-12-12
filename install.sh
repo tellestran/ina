@@ -16,7 +16,7 @@ for v in /Volumes/Ina /Volumes/Ina\ [0-9]*; do
 done
 
 # Four cores: this runs on laptops.
-CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} packaging/bundle.sh
+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} INA_DIST_DIR=dist packaging/bundle.sh
 
 # Copied beside the old one first, so a failed copy leaves that in place. Renaming is safe while it runs.
 new=$(mktemp -d "$apps/.ina-install.XXXXXX")

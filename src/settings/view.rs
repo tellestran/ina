@@ -315,7 +315,7 @@ pub fn view(a: &App, th: &Theme, s: &Settings, code: rune::TextStyle) -> El {
 }
 
 fn editor(th: &Theme, e: &TextEdit, code: rune::TextStyle) -> El {
-    let spans: Vec<Span> = th.syntax.spans(&syntax::highlight(Some("json5"), &e.text), 0);
+    let spans: Vec<Span> = th.syntax.spans(&syntax::Highlighter::builtin().highlight(Some("json5"), &e.text), 0);
     let field = text_input(e, code).key(EDITOR).label("Settings file").spans(spans).color(th.fg).caret(th.fg, th.selection).line_home_end(true)
         .w_full().min_h(400.0).px(ui::XL).py(ui::M)
         .on_edit(|a: &mut App| a.settings.get_or_insert_default().editor.get_or_insert_with(|| TextEdit::new("")))
@@ -449,6 +449,9 @@ fn option(a: &App, th: &Theme, s: &Settings, o: &Opt) -> El {
     if !o.about.is_empty() {
         what = what.child(text(o.about).font(k.ty.small).color(k.c.text_muted).wrap().w_full());
     }
+    if o.id == "appearance.font_family" {
+        what = what.child(text("Aa 0O 1Il  {} => !=").font(k.ty.mono.family(a.mono)).color(th.fg).truncate());
+    }
     if let Some(e) = wrong {
         what = what.child(text(e.clone()).font(k.ty.small).color(th.warning).wrap().w_full().key(format!("issue:{}", o.id)));
     }
@@ -515,8 +518,15 @@ fn option(a: &App, th: &Theme, s: &Settings, o: &Opt) -> El {
             };
             let edit = s.typing.get(&id).map_or_else(|| TextEdit::new(shown.clone()), |t| t.0.clone());
             let (one, two, three) = (id.clone(), id.clone(), id.clone());
-            let width = if matches!(o.kind, Kind::Text) { 240.0 } else { 100.0 };
+            let width = match (id.as_str(), &o.kind) {
+                ("appearance.font_family", _) => 340.0,
+                (_, Kind::Text) => 240.0,
+                _ => 100.0,
+            };
             let mut input = TextInput::new(&edit).label(o.title.clone()).width(None).invalid(wrong.is_some());
+            if id == "appearance.font_family" {
+                input = input.placeholder("'JetBrains Mono', 'Fira Code', Menlo");
+            }
             if usable {
                 input = input
                     .on_edit(move |a: &mut App| &mut a.settings.get_or_insert_default().typing.entry(one.clone()).or_insert_with(|| (TextEdit::new(shown.clone()), shown.clone())).0)
@@ -536,7 +546,7 @@ fn option(a: &App, th: &Theme, s: &Settings, o: &Opt) -> El {
 
 /// A theme as a card: its sidebar and a few lines of code in its own colours, then its name.
 fn swatch(th: &Theme, p: &theme::Preview, on: bool, press: impl Fn(&mut App) + 'static) -> El {
-    const W: f32 = 124.0;
+    const W: f32 = 132.0;
     let bar = |c: rune::Color, w: f32| el().size(w, 4.0).radius(2.0).fill(c);
     let [keyword, string, function] = p.code;
     let code = col().grow(1.0).px(ui::M).py(ui::M).gap(5.0)
@@ -544,15 +554,15 @@ fn swatch(th: &Theme, p: &theme::Preview, on: bool, press: impl Fn(&mut App) + '
         .child(row().gap(ui::S).pl(ui::M).child(bar(p.fg.alpha(0.7), 18.0)).child(bar(string, 34.0)))
         .child(row().gap(ui::S).pl(ui::M).child(bar(keyword, 10.0)).child(bar(p.fg.alpha(0.5), 24.0)))
         .child(row().gap(ui::S).child(bar(p.fg.alpha(0.5), 6.0)).child(spacer()).child(el().size(10.0, 10.0).radius(5.0).fill(p.accent)));
-    let face = row().w(W).h(64.0).radius(ui::ROUND).clip_rounded(ui::ROUND).fill(p.bg).border(1.0, p.border.mix(p.fg, 0.08))
+    let face = row().w_full().h(64.0).radius(ui::ROUND).clip_rounded(ui::ROUND).fill(p.bg).border(1.0, p.border.mix(p.fg, 0.08))
         .child(el().w(18.0).h_full().fill(p.sidebar).border_sides([0.0, 1.0, 0.0, 0.0], p.border))
         .child(code);
     let k = &th.kit;
-    let e = col().key(format!("theme:{}", p.name)).role("radio").label(p.name.clone()).focus_selected(on).w(W + 2.0 * ui::XS).px(ui::XS).py(ui::XS).gap(ui::S)
+    let e = col().key(format!("theme:{}", p.name)).role("radio").label(p.name.clone()).focus_selected(on).w(W).px(6.0).py(6.0).gap(ui::S)
         .radius(ui::ROUND + ui::XS).border(1.5, if on { th.accent } else { rune::Color::TRANSPARENT }).hover_fill(th.hover)
-        .on_press_tx(move |a: &mut App, tx| { tx.instant(); press(a) })
+        .on_press(move |a: &mut App, tx: &mut Tx| { tx.instant(); press(a) })
         .child(face)
-        .child(text(p.name.clone()).font(k.ty.small_medium).color(if on { th.fg } else { k.c.text_muted }).truncate().w_full().px(ui::XS));
+        .child(text(p.name.clone()).font(k.ty.small_medium).color(if on { th.fg } else { k.c.text_muted }).truncate().w_full());
     if on { e.fill(th.sidebar_selected) } else { e }
 }
 
@@ -575,7 +585,7 @@ fn keys(a: &App, th: &Theme, s: &Settings, o: &Opt, mut line: El, usable: bool) 
         .child(text(shown).font(k.ty.ui_compact).color(color).min_w(0.0).truncate());
     if usable {
         let id = o.id.clone();
-        key = key.hover_fill(th.hover).cursor(Cursor::Pointer).on_press_tx(move |a: &mut App, tx: &mut Tx| {
+        key = key.hover_fill(th.hover).cursor(Cursor::Pointer).on_press(move |a: &mut App, tx: &mut Tx| {
             tx.instant();
             if let Some(s) = &mut a.settings {
                 s.calm();
