@@ -20,6 +20,13 @@ You'll need an Apple silicon Mac running macOS 13 or later.
 2. Open it and drag **Ina** into **Applications**.
 3. On first launch, open Ina once, then choose **Open Anyway** in System Settings → Privacy & Security.
 
+To open a folder from a shell, as with `code .`, run `./install.sh` from a clone of this repository. It installs Ina and links the `ina` command into `~/.local/bin`. Then:
+
+```sh
+cd ~/src/my-project
+ina .
+```
+
 ## Build it yourself
 
 Install Rust 1.98 or later and the Xcode Command Line Tools, then run this from the repository root:

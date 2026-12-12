@@ -1,0 +1,34 @@
+#!/bin/bash
+# Opens folders in Ina from a shell, as `code .` does: `ina .`, `ina ~/a ~/b`, or `ina` alone.
+# An Ina already running takes them; otherwise it starts. `ina plugin …` runs Ina's own command.
+set -euo pipefail
+
+id=dev.ina.Ina
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+
+if [ "${1:-}" = plugin ]; then
+  # Beside Ina's executable when this is the copy in Ina.app.
+  exec "$here/../MacOS/ina" "$@"
+fi
+
+case "${1:-}" in
+  -h|--help)
+    echo "Usage: ina [folder …]    Open folders in Ina; with none, just Ina."
+    echo "       ina plugin …      Ina's plugins, as in: ina plugin list"
+    exit 0
+    ;;
+esac
+
+folders=()
+for f in "$@"; do
+  if [ ! -d "$f" ]; then
+    echo "ina: $f isn't a folder" >&2
+    exit 1
+  fi
+  folders+=("$(cd "$f" && pwd -P)")
+done
+
+if [ ${#folders[@]} -eq 0 ]; then
+  exec open -b "$id"
+fi
+exec open -b "$id" "${folders[@]}"

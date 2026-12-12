@@ -52,6 +52,10 @@ impl Settings {
 
 impl App {
     pub fn open_settings(&mut self, tx: &mut Tx) {
+        // Where the `ina` command stands may have changed in a shell meanwhile.
+        if self.editor_tab != EditorTab::Settings {
+            self.shell_command(None);
+        }
         let editing = self.settings.get_or_insert_with(Settings::default).editor.is_some();
         if self.editor_tab != EditorTab::Settings {
             self.show_editor(EditorTab::Settings);
@@ -373,6 +377,10 @@ fn options(a: &App, th: &Theme, s: &Settings) -> El {
                 list = list.child(option(a, th, s, o)).child(rule(1.0, th.border.alpha(0.5)));
             }
         }
+        if wanted.split_whitespace().all(|w| SHELL_WORDS.contains(w)) {
+            none = false;
+            list = list.child(text("Shell").font(k.ty.small_medium).color(k.c.text_faint).pt(ui::XL).pb(ui::S)).child(shell_command(a, th));
+        }
         if none {
             list = list.child(say(format!("No setting matches “{}”", s.filter.text.trim()), k.c.text_faint));
         }
@@ -386,7 +394,46 @@ fn options(a: &App, th: &Theme, s: &Settings) -> El {
         }
         list = list.child(option(a, th, s, o)).child(rule(1.0, th.border.alpha(0.5)));
     }
+    if section.id == "editor" {
+        list = list.child(text("Shell").font(k.ty.small_medium).color(k.c.text_faint).pt(ui::XL).pb(ui::S)).child(shell_command(a, th));
+    }
     page(th, format!("settings-list:{}", section.id), list)
+}
+
+/// What finds the shell command in a search of the settings.
+const SHELL_WORDS: &str = "ina command shell terminal path install open folder code";
+
+/// The `ina` command: where it is, and a button to install or remove it. It isn't in the file.
+fn shell_command(a: &App, th: &Theme) -> El {
+    use crate::shell::Status;
+    let (k, sh) = (&th.kit, &a.shell);
+    let link = sh.place.as_ref().map_or_else(|| "~/.local/bin/ina".into(), |p| p.link.display().to_string());
+    let say = |t: String, c: rune::Color| text(t).font(k.ty.small).color(c).wrap().w_full();
+    let mut what = col().grow(1.0).min_w(90.0).gap(3.0)
+        .child(text("Open folders with “ina .” in a shell").font(k.ty.ui_compact).color(th.fg).wrap().w_full())
+        .child(say(match sh.status {
+            None => "Looking…".into(),
+            Some(Status::Unbundled) => "Only Ina.app has the command. Install Ina with install.sh, or from its disk image".into(),
+            Some(Status::Missing) => format!("As “code .” does. Links {link}"),
+            Some(Status::Installed) => format!("Linked at {link}"),
+            Some(Status::Other) => format!("{link} is something else, so Ina leaves it alone"),
+        }, k.c.text_muted).key("shell-command-status"));
+    if sh.status == Some(Status::Installed) && !sh.on_path
+        && let Some(bin) = sh.place.as_ref().and_then(|p| p.link.parent())
+    {
+        what = what.child(say(format!("{} isn't on your shell's PATH: add it there to use ina", bin.display()), th.warning));
+    }
+    if let Some(e) = &sh.error {
+        what = what.child(say(e.clone(), th.warning).key("shell-command-error"));
+    }
+    let mut line = row().key("set:shell-command").w_full().min_h(44.0).py(ui::M).gap(ui::M).center_y().child(what);
+    line = line.child(match (sh.busy, sh.status) {
+        (true, _) => say("…".into(), k.c.text_muted).w(20.0),
+        (false, Some(Status::Missing)) => button(th, "shell-command-install".into(), "Install", false, |a, _| a.shell_command(Some(true))),
+        (false, Some(Status::Installed)) => button(th, "shell-command-remove".into(), "Remove", false, |a, _| a.shell_command(Some(false))),
+        _ => el(),
+    });
+    line
 }
 
 /// Options no wider than can be read across, from the bar's own edge.

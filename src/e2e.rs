@@ -106,6 +106,8 @@ fn start(dir: &Path, cfg: &Path) -> Ui {
         // Not the shell of whoever runs this, with all that it starts.
         std::env::set_var("SHELL", "/bin/sh");
         std::env::set_var("INA_DATA_DIR", cfg.join("data"));
+        // Never the PATH of whoever runs this.
+        std::env::set_var("INA_BIN_DIR", cfg.join("bin"));
     }
     let mut app = crate::build();
     let dir = dir.to_owned();
@@ -980,6 +982,16 @@ fn the_whole_app() {
     fill(&mut ui, "terminal.scrollback", "1234");
     ui.click("section:keymap");
     assert!(ui.rt.state.cfg.terminal_scrollback == 1234 && file().contains("scrollback: 1234"));
+    // The `ina` command has a place among them, though not in the file. Run from here rather than
+    // from Ina.app, there's nothing for it to link to, and nothing is made.
+    ui.click("section:editor");
+    ui.until("the command is looked at", |a| a.shell.status == Some(crate::shell::Status::Unbundled));
+    assert!(ui.rt.find("set:shell-command").is_some() && ui.rt.find("shell-command-install").is_none());
+    assert!(ui.texts().iter().any(|t| t.starts_with("Only Ina.app has the command")));
+    ui.rt.update(|a, tx| { a.perform(crate::settings::keymap::Action::InstallShellCommand, tx); });
+    ui.until("installing says why not", |a| a.shell.error.as_deref().is_some_and(|e| e.contains("install.sh")) && !a.shell.busy);
+    assert!(std::fs::symlink_metadata(cfg.join("bin/ina")).is_err());
+    ui.click("section:keymap");
 
     // The editor shows the file, takes what is typed, and complains of nothing.
     ui.click("settings-file");

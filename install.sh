@@ -28,6 +28,21 @@ if [ -e "$app" ]; then mv "$app" "$new/old.app"; fi
 mv "$new/Ina.app" "$app"
 
 echo "Installed $app"
+
+# `ina .` in a shell, as `code .` is. Only a link of ours, or none, is replaced.
+bin=${INA_BIN_DIR:-$HOME/.local/bin}
+link="$bin/ina"
+if { [ -e "$link" ] || [ -L "$link" ]; } && ! { [ -L "$link" ] && [[ "$(readlink "$link")" == */Ina.app/Contents/Resources/ina ]]; }; then
+  echo "$link is something else: left alone, so 'ina' in a shell isn't Ina's."
+else
+  mkdir -p "$bin"
+  ln -sfn "$app/Contents/Resources/ina" "$link"
+  echo "Linked $link: open a folder with 'ina .'"
+  case ":$PATH:" in
+    *":$bin:"*) ;;
+    *) echo "$bin isn't on your PATH: add it to use 'ina'." ;;
+  esac
+fi
 if pgrep -qf "^$app/Contents/MacOS/ina"; then
   echo "Ina is still running the old version: save your files, then quit it (⌘Q) and open it again."
 else

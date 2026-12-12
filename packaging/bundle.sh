@@ -15,6 +15,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/ina "$app/Contents/MacOS/ina"
 cp assets/Ina.icns "$app/Contents/Resources/Ina.icns"
 cp crates/ghostty/LICENSE "$app/Contents/Resources/OpenCode-LICENSE.txt"
+# The shell command, `ina .`; install.sh links it onto the PATH.
+cp packaging/ina "$app/Contents/Resources/ina"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

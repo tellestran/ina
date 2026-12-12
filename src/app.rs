@@ -55,8 +55,22 @@ pub enum Msg {
     /// Answers the check numbered so.
     Missing(u64, Vec<(&'static str, String)>),
     Installed { plugin: &'static str, result: Result<(), String> },
+    /// Where the `ina` command stands, after looking or after a change, which failed if `error`.
+    Shell { place: crate::shell::Place, status: crate::shell::Status, on_path: bool, error: Option<String> },
     /// A file or folder was made, renamed or trashed.
     Fs { root: PathBuf, result: Result<crate::files::Done, String> },
+}
+
+/// The `ina` command in a shell, as the settings show it.
+#[derive(Default)]
+pub struct ShellCommand {
+    /// None until looked at.
+    pub status: Option<crate::shell::Status>,
+    pub place: Option<crate::shell::Place>,
+    /// A new shell finds the link's folder.
+    pub on_path: bool,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// What a plugin that is on can install and hasn't.
@@ -201,6 +215,7 @@ pub struct App {
     pub registry: Registry,
     /// What they could install and haven't, by plugin.
     pub missing: BTreeMap<&'static str, Missing>,
+    pub shell: ShellCommand,
     /// The last check for it: an older one's answer may predate an install.
     checked: u64,
     pub file: File,
@@ -258,7 +273,7 @@ impl App {
             mono: family(&cfg.font_family), cfg, saved: config::load_state(), theme: Rc::new(theme), preview: None, link: None, look: 1, spaces: Vec::new(), active: 0,
             tab: SidebarTab::Files, hover: None, note: None, scale: 2.0, term_focused: None, pane: None, confirm: None, waker: None, send, recv, watcher: None,
             watched: Vec::new(), dirty: None, dirty_paths: Vec::new(), dirty_config: false, loads: LoadQueue::default(), next: 1, clock: 0.0, screen: Vec::new(), generation: 0,
-            available, on: BTreeSet::new(), registry: Registry::default(), missing: BTreeMap::new(), checked: 0, file, keys, settings: None, palette: None, find: None, search: Search::default(), history: History::default(), asked: None, pointer: None, careted: None, take_caret: false, code_focused: false,
+            available, on: BTreeSet::new(), registry: Registry::default(), missing: BTreeMap::new(), shell: ShellCommand::default(), checked: 0, file, keys, settings: None, palette: None, find: None, search: Search::default(), history: History::default(), asked: None, pointer: None, careted: None, take_caret: false, code_focused: false,
             detached_diff: rune_kit::diff::DiffState::new(Vec::new()),
             detached_edit: rune::TextEdit::new(""),
             editor_tab: EditorTab::File, tab_shown: (0, EditorTab::File, 0, 0), zoom: 0.0, split: false, welcome_height: 0.0, blame: false, blaming: None, follow: None, lift: None,
@@ -344,6 +359,26 @@ impl App {
             let home = plugins::home(plugin);
             let result = tools.iter().filter(|t| !t.1.installed(&home)).try_for_each(|t| t.1.install(&home));
             Msg::Installed { plugin, result }
+        });
+    }
+
+    /// Looks at the `ina` command, or installs or removes it, then says where it stands.
+    pub fn shell_command(&mut self, change: Option<bool>) {
+        if self.shell.busy {
+            return;
+        }
+        (self.shell.busy, self.shell.error) = (true, None);
+        self.task(move || {
+            use crate::shell;
+            let place = shell::place();
+            let error = match change {
+                Some(true) => shell::install(&place).err(),
+                Some(false) => shell::remove(&place).err(),
+                None => None,
+            };
+            let status = shell::status(&place);
+            let on_path = status == shell::Status::Installed && place.link.parent().is_some_and(shell::on_path);
+            Msg::Shell { place, status, on_path, error }
         });
     }
 
@@ -1376,6 +1411,18 @@ impl App {
                     (m.installing, m.error) = (false, Some(e));
                 },
             },
+            Msg::Shell { place, status, on_path, error } => {
+                let was = self.shell.status;
+                let link = place.link.display().to_string();
+                self.shell = ShellCommand { status: Some(status), place: Some(place), on_path, busy: false, error: error.clone() };
+                use crate::shell::Status;
+                match (error, was, status) {
+                    (Some(e), ..) => self.say(e),
+                    (None, Some(Status::Missing), Status::Installed) => self.say(format!("Installed {link}. Open a folder from a new shell with: ina .")),
+                    (None, Some(Status::Installed), Status::Missing) => self.say(format!("Removed {link}")),
+                    _ => {}
+                }
+            }
             Msg::Files { root, files } => {
                 let here = self.ws().is_some_and(|w| *w.root() == root);
                 let Some(p) = self.palette.as_mut().filter(|_| here) else { return false };
@@ -1838,6 +1885,8 @@ impl App {
             Action::SplitDiff => self.split = !self.split,
             Action::Review => self.open_review(Against::Head, tx),
             Action::ReviewBranch => self.open_review(Against::BRANCH, tx),
+            Action::InstallShellCommand => self.shell_command(Some(true)),
+            Action::RemoveShellCommand => self.shell_command(Some(false)),
             Action::ToggleBlame => {
                 self.blame = !self.blame;
                 // The caret's line still says, with inline blame on.

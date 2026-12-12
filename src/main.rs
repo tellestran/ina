@@ -21,6 +21,7 @@ mod review;
 mod save;
 mod search;
 mod settings;
+mod shell;
 mod terminal;
 mod theme;
 mod ui;
